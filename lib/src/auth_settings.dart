@@ -1,0 +1,123 @@
+class AuthSettings {
+  final bool enableEmailVerification;
+  final bool enable2FA;
+  final Duration accessTokenTTL;
+
+  const AuthSettings({
+    this.enableEmailVerification = false,
+    this.enable2FA = false,
+    this.accessTokenTTL = const Duration(minutes: 60),
+  });
+}
+
+class EmailVerificationSettings {
+  static const String successHtml = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Email Verified</title>
+  <style>
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #e5e7eb;
+    }
+
+    .card {
+      background: #020617;
+      padding: 32px 40px;
+      border-radius: 14px;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.6);
+      text-align: center;
+      max-width: 420px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 26px;
+    }
+
+    p {
+      margin: 0;
+      font-size: 15px;
+      color: #94a3b8;
+    }
+
+    .icon {
+      font-size: 42px;
+      margin-bottom: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">✅</div>
+    <h1>Email verified</h1>
+    <p>You can safely close this tab.</p>
+  </div>
+</body>
+</html>
+''';
+
+  static const String failureHtml = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Verification Failed</title>
+  <style>
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #e5e7eb;
+    }
+
+    .card {
+      background: #020617;
+      padding: 32px 40px;
+      border-radius: 14px;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.6);
+      text-align: center;
+      max-width: 420px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 26px;
+    }
+
+    p {
+      margin: 0;
+      font-size: 15px;
+      color: #94a3b8;
+    }
+
+    .icon {
+      font-size: 42px;
+      margin-bottom: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">❌</div>
+    <h1>Verification failed</h1>
+    <p>The link is invalid or has expired.</p>
+  </div>
+</body>
+</html>
+''';
+}
