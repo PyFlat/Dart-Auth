@@ -58,7 +58,7 @@ class DartAuth<
       return (Request request) async {
         final header = request.headers['authorization'];
         if (header == null || !header.startsWith('Bearer ')) {
-          return JsonResponse.forbidden({'error': 'Missing token'});
+          return JsonResponse.unauthorized({'error': 'Missing token'});
         }
 
         final payload = jwt.verify(
@@ -66,13 +66,13 @@ class DartAuth<
           type: JwtType.accessToken,
         );
         if (payload == null) {
-          return JsonResponse.forbidden({'error': 'Invalid token'});
+          return JsonResponse.unauthorized({'error': 'Invalid token'});
         }
 
         final user = await userManager.findById(id: payload.id);
 
         if (user == null || user.tokenVersion != payload.tokenVersion) {
-          return JsonResponse.forbidden({'error': 'Invalid token'});
+          return JsonResponse.unauthorized({'error': 'Invalid token'});
         }
 
         return await innerHandler(
@@ -187,13 +187,13 @@ class DartAuth<
     );
 
     if (jwtData == null) {
-      return JsonResponse.forbidden({'error': 'Invalid token'});
+      return JsonResponse.unauthorized({'error': 'Invalid token'});
     }
 
     final ok = await userManager.onEmailVerified(id: jwtData.id);
 
     if (!ok) {
-      return Response.forbidden(
+      return Response.unauthorized(
         EmailVerificationSettings.failureHtml,
         headers: {'Content-Type': 'text/html'},
       );
