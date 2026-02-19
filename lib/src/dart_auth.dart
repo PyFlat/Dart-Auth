@@ -14,6 +14,44 @@ import 'models/responses/login_response.dart';
 import 'password_hasher.dart';
 import 'user_manager.dart';
 
+typedef ErrorPayload = Object;
+
+class ErrorResponses {
+  final Map<ErrorType, ErrorPayload> _responses;
+
+  ErrorResponses._(this._responses);
+
+  factory ErrorResponses.defaults() {
+    return ErrorResponses._({
+      ErrorType.missingToken: const {'error': 'Missing token'},
+      ErrorType.invalidPayload: const {'error': 'Invalid token'},
+      ErrorType.invalidUser: const {'error': 'Invalid token'},
+      ErrorType.invalidTokenVersion: const {'error': 'Invalid token'},
+      ErrorType.invalidBody: const {'error': 'Invalid request body'},
+      ErrorType.invalidLoginCredentials: const {
+        'error': 'Invalid username or password',
+      },
+      ErrorType.internalServerError: const {'error': 'Internal server error'},
+    });
+  }
+
+  ErrorResponses override(Map<ErrorType, ErrorPayload> overrides) {
+    return ErrorResponses._({..._responses, ...overrides});
+  }
+
+  ErrorPayload operator [](ErrorType type) => _responses[type]!;
+}
+
+enum ErrorType {
+  missingToken,
+  invalidPayload,
+  invalidUser,
+  invalidTokenVersion,
+  invalidBody,
+  invalidLoginCredentials,
+  internalServerError,
+}
+
 class DartAuth<
   TUser extends UserData,
   TLogin extends LoginData,
@@ -25,6 +63,8 @@ class DartAuth<
   final AuthSettings settings;
   final JwtCodec<TJwt> jwt;
   late PasswordHasher _passwordHasher;
+
+  late ErrorResponses _errorResponses;
 
   late TLogin Function(Map<String, dynamic>) fromLoginJson;
   late TRegister Function(Map<String, dynamic>) fromRegisterJson;
@@ -38,10 +78,12 @@ class DartAuth<
     required this.settings,
     required this.jwt,
     this.hashRounds = 12,
+    ErrorResponses? errorResponses,
     TLogin Function(Map<String, dynamic>)? fromLoginJson,
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
     TJwt Function(TUser user)? jwtDataFromUser,
   }) {
+    _errorResponses = errorResponses ?? ErrorResponses.defaults();
     this.fromLoginJson =
         fromLoginJson ?? (json) => LoginData.fromJson(json) as TLogin;
     this.fromRegisterJson =
@@ -58,7 +100,9 @@ class DartAuth<
       return (Request request) async {
         final header = request.headers['authorization'];
         if (header == null || !header.startsWith('Bearer ')) {
-          return JsonResponse.unauthorized({'error': 'Missing token'});
+          return JsonResponse.unauthorized(
+            _errorResponses[ErrorType.missingToken],
+          );
         }
 
         final payload = jwt.verify(
@@ -66,13 +110,23 @@ class DartAuth<
           type: JwtType.accessToken,
         );
         if (payload == null) {
-          return JsonResponse.unauthorized({'error': 'Invalid token'});
+          return JsonResponse.unauthorized(
+            _errorResponses[ErrorType.invalidPayload],
+          );
         }
 
         final user = await userManager.findById(id: payload.id);
 
-        if (user == null || user.tokenVersion != payload.tokenVersion) {
-          return JsonResponse.unauthorized({'error': 'Invalid token'});
+        if (user == null) {
+          return JsonResponse.unauthorized(
+            _errorResponses[ErrorType.invalidUser],
+          );
+        }
+
+        if (user.tokenVersion != payload.tokenVersion) {
+          return JsonResponse.unauthorized(
+            _errorResponses[ErrorType.invalidTokenVersion],
+          );
         }
 
         return await innerHandler(
@@ -115,29 +169,44 @@ class DartAuth<
     }
   }
 
+  bool verifyPassword({required String password, required String hash}) {
+    return _passwordHasher.verify(password, hash);
+  }
+
+  String hashPassword(String password) {
+    return _passwordHasher.hash(password);
+  }
+
   Future<Response> _login(Request req) async {
     final login = await parseLoginData(req);
 
     if (login == null) {
-      return JsonResponse.badRequest({'error': 'Invalid login data'});
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
     final user = await userManager.findById(id: login.id);
 
     if (user == null || user.passwordHash == null) {
-      return JsonResponse.forbidden({'error': 'Invalid username or password'});
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidLoginCredentials],
+      );
     }
 
-    final ok = _passwordHasher.verify(login.password, user.passwordHash!);
+    final ok = verifyPassword(
+      password: login.password,
+      hash: user.passwordHash!,
+    );
 
     if (!ok) {
-      return JsonResponse.forbidden({'error': 'Invalid username or password'});
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidLoginCredentials],
+      );
     }
 
     if (user.tokenVersion == null) {
-      return JsonResponse.internalServerError({
-        'error': 'User has no token version',
-      });
+      return JsonResponse.internalServerError(
+        _errorResponses[ErrorType.invalidTokenVersion],
+      );
     }
 
     final jwtData = jwtDataFromUser(user);
@@ -160,7 +229,7 @@ class DartAuth<
   Future<Response> _register(Request req) async {
     final register = await parseRegisterData(req);
     if (register == null) {
-      return JsonResponse.badRequest({'error': 'Invalid register data'});
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
     final hash = _passwordHasher.hash(register.password);
@@ -169,7 +238,9 @@ class DartAuth<
     final user = await userManager.createUser(registerData: register);
 
     if (user == null) {
-      return JsonResponse.internalServerError({'error': 'Error creating user'});
+      return JsonResponse.internalServerError(
+        _errorResponses[ErrorType.internalServerError],
+      );
     }
 
     return JsonResponse.ok(user.toJson());
@@ -178,7 +249,7 @@ class DartAuth<
   Future<Response> _verifyEmail(Request req) async {
     final token = req.url.queryParameters['token'];
     if (token == null) {
-      return JsonResponse.badRequest({'error': 'Missing token'});
+      return JsonResponse.badRequest(_errorResponses[ErrorType.missingToken]);
     }
 
     final jwtData = jwt.verify(
@@ -187,7 +258,9 @@ class DartAuth<
     );
 
     if (jwtData == null) {
-      return JsonResponse.unauthorized({'error': 'Invalid token'});
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidPayload],
+      );
     }
 
     final ok = await userManager.onEmailVerified(id: jwtData.id);
