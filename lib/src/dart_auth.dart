@@ -98,17 +98,18 @@ class DartAuth<
   Middleware get authMiddleware {
     return (Handler innerHandler) {
       return (Request request) async {
-        final header = request.headers['authorization'];
-        if (header == null || !header.startsWith('Bearer ')) {
-          return JsonResponse.unauthorized(
-            _errorResponses[ErrorType.missingToken],
-          );
+        String? token = request.url.queryParameters['token'];
+        if (token == null) {
+          final header = request.headers['authorization'];
+          if (header == null || !header.startsWith('Bearer ')) {
+            return JsonResponse.unauthorized(
+              _errorResponses[ErrorType.missingToken],
+            );
+          }
+          token = header.substring(7);
         }
 
-        final payload = jwt.verify(
-          token: header.substring(7),
-          type: JwtType.accessToken,
-        );
+        final payload = jwt.verify(token: token, type: JwtType.accessToken);
         if (payload == null) {
           return JsonResponse.unauthorized(
             _errorResponses[ErrorType.invalidPayload],
