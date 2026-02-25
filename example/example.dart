@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:dart_auth/dart_auth.dart';
-import 'package:shared_utils/shared_utils.dart';
+import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart';
 import 'package:shelf_router/shelf_router.dart';

@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:shared_utils/shared_utils.dart';
+import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 
