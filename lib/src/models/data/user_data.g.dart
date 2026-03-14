@@ -10,10 +10,12 @@ UserData _$UserDataFromJson(Map<String, dynamic> json) => UserData(
   id: json['id'] as String,
   passwordHash: json['passwordHash'] as String?,
   tokenVersion: (json['tokenVersion'] as num?)?.toInt(),
+  emailVerified: json['emailVerified'] as bool?,
 );
 
 Map<String, dynamic> _$UserDataToJson(UserData instance) => <String, dynamic>{
   'id': instance.id,
   'passwordHash': instance.passwordHash,
   'tokenVersion': instance.tokenVersion,
+  'emailVerified': instance.emailVerified,
 };

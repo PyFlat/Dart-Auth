@@ -10,30 +10,32 @@ List<UserData> _users = [];
 
 class UserManagerImpl extends UserManager<UserData, RegisterData> {
   @override
-  Future<UserData?> findById({required String id}) async {
+  Future<UserOrError<UserData>> findById({required String id}) async {
     for (final user in _users) {
       if (user.id == id) {
-        return user;
+        return (user: user, error: null);
       }
     }
-    return null;
+    return (user: null, error: Response.notFound("User not found"));
   }
 
   @override
-  Future<UserData?> createUser({required RegisterData registerData}) async {
+  Future<UserOrError<UserData>> createUser({
+    required RegisterData registerData,
+  }) async {
     final user = UserData(
       id: registerData.id,
       passwordHash: registerData.passwordHash!,
       tokenVersion: 0,
     );
     _users.add(user);
-    return user;
+    return (user: user, error: null);
   }
 
   @override
   Future<bool> onEmailVerified({required String id}) async {
-    final user = await findById(id: id);
-    if (user == null) {
+    final findResult = await findById(id: id);
+    if (findResult.user == null) {
       return false;
     }
     return true;
@@ -74,7 +76,7 @@ void main() async {
       '/test',
       (Router()..get('/', (Request request) async {
             final jwtData = request.jwtPayload;
-            final user = await userManager.findById(id: jwtData.id);
+            final user = (await userManager.findById(id: jwtData.id)).user;
 
             user?.tokenVersion = (user.tokenVersion ?? 0) + 1;
 
@@ -116,7 +118,7 @@ void main() async {
   final publicHandler = basePipeline.addHandler(buildPublicApiRouter().call);
 
   final protectedHandler = basePipeline
-      .addMiddleware(auth.authMiddleware)
+      .addMiddleware(auth.authMiddleware())
       .addHandler(buildProtectedApiRouter().call);
 
   final cascade = Cascade().add(publicHandler).add(protectedHandler).handler;

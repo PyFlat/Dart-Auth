@@ -12,6 +12,7 @@ import 'models/data/jwt_data.dart';
 import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
 import 'password_hasher.dart';
+import 'rate_limiter.dart';
 import 'user_manager.dart';
 
 typedef ErrorPayload = Object;
@@ -32,6 +33,13 @@ class ErrorResponses {
         'error': 'Invalid username or password',
       },
       ErrorType.internalServerError: const {'error': 'Internal server error'},
+      ErrorType.tooManyRegistrationAttempts: const {
+        'error': 'Too many registration attempts. Please try again later.',
+      },
+      ErrorType.emailNotVerified: const {
+        'error':
+            'Email not verified. Please verify your email before logging in.',
+      },
     });
   }
 
@@ -50,7 +58,15 @@ enum ErrorType {
   invalidBody,
   invalidLoginCredentials,
   internalServerError,
+  tooManyRegistrationAttempts,
+  emailNotVerified,
 }
+
+final registerLimiter = RateLimiter(
+  minInterval: Duration(seconds: 10),
+  maxPerWindow: 5,
+  window: Duration(hours: 1),
+);
 
 class DartAuth<
   TUser extends UserData,
@@ -95,7 +111,9 @@ class DartAuth<
     _passwordHasher = PasswordHasher(hashRounds: hashRounds);
   }
 
-  Middleware get authMiddleware {
+  Middleware authMiddleware({
+    List<String> excludeEmailVerifiedPaths = const [],
+  }) {
     return (Handler innerHandler) {
       return (Request request) async {
         String? token = request.url.queryParameters['token'];
@@ -116,17 +134,29 @@ class DartAuth<
           );
         }
 
-        final user = await userManager.findById(id: payload.id);
+        final findResult = await userManager.findById(id: payload.id);
 
-        if (user == null) {
+        if (findResult.error != null) {
+          return findResult.error!;
+        }
+
+        if (findResult.user == null) {
           return JsonResponse.unauthorized(
             _errorResponses[ErrorType.invalidUser],
           );
         }
 
-        if (user.tokenVersion != payload.tokenVersion) {
+        if (findResult.user!.tokenVersion != payload.tokenVersion) {
           return JsonResponse.unauthorized(
             _errorResponses[ErrorType.invalidTokenVersion],
+          );
+        }
+
+        if (settings.enableEmailVerification &&
+            findResult.user!.emailVerified != true &&
+            !excludeEmailVerifiedPaths.contains(request.url.path)) {
+          return JsonResponse.forbidden(
+            _errorResponses[ErrorType.emailNotVerified],
           );
         }
 
@@ -185,9 +215,13 @@ class DartAuth<
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
-    final user = await userManager.findById(id: login.id);
+    final findResult = await userManager.findById(id: login.id);
 
-    if (user == null || user.passwordHash == null) {
+    if (findResult.error != null && findResult.user == null) {
+      return findResult.error!;
+    }
+
+    if (findResult.user == null || findResult.user!.passwordHash == null) {
       return JsonResponse.forbidden(
         _errorResponses[ErrorType.invalidLoginCredentials],
       );
@@ -195,7 +229,7 @@ class DartAuth<
 
     final ok = verifyPassword(
       password: login.password,
-      hash: user.passwordHash!,
+      hash: findResult.user!.passwordHash!,
     );
 
     if (!ok) {
@@ -204,13 +238,13 @@ class DartAuth<
       );
     }
 
-    if (user.tokenVersion == null) {
+    if (findResult.user!.tokenVersion == null) {
       return JsonResponse.internalServerError(
         _errorResponses[ErrorType.invalidTokenVersion],
       );
     }
 
-    final jwtData = jwtDataFromUser(user);
+    final jwtData = jwtDataFromUser(findResult.user!);
 
     final token = jwt.createToken(
       data: jwtData,
@@ -222,12 +256,18 @@ class DartAuth<
         token: token,
         issuedAt: DateTime.now(),
         expiresAt: DateTime.now().add(settings.accessTokenTTL),
-        user: user,
+        user: findResult.user!,
       ).toJson((user) => user.toJson()),
     );
   }
 
   Future<Response> _register(Request req) async {
+    if (!registerLimiter.allow(req)) {
+      return JsonResponse.tooManyRequests(
+        _errorResponses[ErrorType.tooManyRegistrationAttempts],
+      );
+    }
+
     final register = await parseRegisterData(req);
     if (register == null) {
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
@@ -238,13 +278,11 @@ class DartAuth<
 
     final user = await userManager.createUser(registerData: register);
 
-    if (user == null) {
-      return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.internalServerError],
-      );
+    if (user.error != null) {
+      return user.error!;
     }
 
-    return JsonResponse.ok(user.toJson());
+    return JsonResponse.ok(user.user!.toJson());
   }
 
   Future<Response> _verifyEmail(Request req) async {
