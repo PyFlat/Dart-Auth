@@ -36,6 +36,9 @@ class ErrorResponses {
       ErrorType.tooManyRegistrationAttempts: const {
         'error': 'Too many registration attempts. Please try again later.',
       },
+      ErrorType.tooManyPasswordResetAttempts: const {
+        'error': 'Too many password reset attempts. Please try again later.',
+      },
       ErrorType.emailNotVerified: const {
         'error':
             'Email not verified. Please verify your email before logging in.',
@@ -59,11 +62,18 @@ enum ErrorType {
   invalidLoginCredentials,
   internalServerError,
   tooManyRegistrationAttempts,
+  tooManyPasswordResetAttempts,
   emailNotVerified,
 }
 
 final registerLimiter = RateLimiter(
   minInterval: Duration(seconds: 10),
+  maxPerWindow: 5,
+  window: Duration(hours: 1),
+);
+
+final passwordResetLimiter = RateLimiter(
+  minInterval: Duration(seconds: 30),
   maxPerWindow: 5,
   window: Duration(hours: 1),
 );
@@ -175,6 +185,9 @@ class DartAuth<
     if (settings.enableEmailVerification) {
       r.get('/verify-email', _verifyEmail);
     }
+
+    r.post('/request-password-reset', _requestPasswordReset);
+    r.post('/reset-password', _resetPassword);
 
     return r;
   }
@@ -314,5 +327,80 @@ class DartAuth<
       EmailVerificationSettings.successHtml,
       headers: {'Content-Type': 'text/html'},
     );
+  }
+
+  Future<Response> _requestPasswordReset(Request req) async {
+    if (!passwordResetLimiter.allow(req)) {
+      return JsonResponse.tooManyRequests(
+        _errorResponses[ErrorType.tooManyPasswordResetAttempts],
+      );
+    }
+
+    final data = await req.readAsString();
+    final jsonData = jsonDecode(data);
+    final id = jsonData['id'];
+
+    if (id == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final result = await userManager.findById(id: id);
+
+    if (result.user == null) {
+      return JsonResponse.ok({'message': 'Password reset requested'});
+    }
+
+    await userManager.sendPasswordResetMessage(user: result.user!);
+
+    return JsonResponse.ok({'message': 'Password reset requested'});
+  }
+
+  Future<Response> _resetPassword(Request req) async {
+    final data = await req.readAsString();
+    final jsonData = jsonDecode(data);
+
+    final token = jsonData['token'];
+    final newPassword = jsonData['password'];
+
+    if (token == null || newPassword == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final jwtData = jwt.verify(token: token, type: JwtType.passwordResetToken);
+
+    if (jwtData == null) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidPayload],
+      );
+    }
+
+    final result = await userManager.findById(id: jwtData.id);
+
+    if (result.error != null) {
+      return result.error!;
+    }
+
+    if (result.user == null) {
+      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
+    }
+
+    if (jwtData.tokenVersion != result.user!.tokenVersion) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidTokenVersion],
+      );
+    }
+
+    final hash = _passwordHasher.hash(newPassword);
+
+    final ok = await userManager.onPasswordReset(
+      user: result.user!,
+      newPasswordHash: hash,
+    );
+
+    if (!ok) {
+      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
+    }
+
+    return JsonResponse.ok({'message': 'Password reset successful'});
   }
 }

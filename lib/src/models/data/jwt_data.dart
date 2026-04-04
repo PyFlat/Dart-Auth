@@ -2,7 +2,12 @@ import 'package:json_annotation/json_annotation.dart';
 
 part 'jwt_data.g.dart';
 
-enum JwtType { accessToken, refreshToken, emailVerificationToken }
+enum JwtType {
+  accessToken,
+  refreshToken,
+  emailVerificationToken,
+  passwordResetToken,
+}
 
 @JsonSerializable()
 class JwtData {

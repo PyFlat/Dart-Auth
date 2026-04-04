@@ -40,6 +40,19 @@ class UserManagerImpl extends UserManager<UserData, RegisterData> {
     }
     return true;
   }
+
+  @override
+  Future<void> sendPasswordResetMessage({required UserData user}) async {
+    print('Password reset requested for user ${user.id}.');
+  }
+
+  @override
+  Future<bool> onPasswordReset({
+    required UserData user,
+    required String newPasswordHash,
+  }) async {
+    return true;
+  }
 }
 
 extension RequestJWTPayload on Request {

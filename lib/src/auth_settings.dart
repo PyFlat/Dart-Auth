@@ -2,11 +2,13 @@ class AuthSettings {
   final bool enableEmailVerification;
   final bool enable2FA;
   final Duration accessTokenTTL;
+  final Duration passworResetTokenTTL;
 
   const AuthSettings({
     this.enableEmailVerification = false,
     this.enable2FA = false,
     this.accessTokenTTL = const Duration(minutes: 60),
+    this.passworResetTokenTTL = const Duration(minutes: 30),
   });
 }
 

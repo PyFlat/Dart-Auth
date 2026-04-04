@@ -14,4 +14,11 @@ abstract class UserManager<
   Future<UserOrError<TUser>> createUser({required TRegister registerData});
 
   Future<bool> onEmailVerified({required String id});
+
+  Future<void> sendPasswordResetMessage({required TUser user});
+
+  Future<bool> onPasswordReset({
+    required TUser user,
+    required String newPasswordHash,
+  });
 }
