@@ -39,6 +39,9 @@ class ErrorResponses {
       ErrorType.tooManyPasswordResetAttempts: const {
         'error': 'Too many password reset attempts. Please try again later.',
       },
+      ErrorType.tooManyLoginAttempts: const {
+        'error': 'Too many login attempts. Please try again later.',
+      },
       ErrorType.emailNotVerified: const {
         'error':
             'Email not verified. Please verify your email before logging in.',
@@ -63,6 +66,7 @@ enum ErrorType {
   internalServerError,
   tooManyRegistrationAttempts,
   tooManyPasswordResetAttempts,
+  tooManyLoginAttempts,
   emailNotVerified,
 }
 
@@ -78,6 +82,12 @@ final passwordResetLimiter = RateLimiter(
   window: Duration(hours: 1),
 );
 
+final loginLimiter = RateLimiter(
+  minInterval: Duration(seconds: 1),
+  maxPerWindow: 10,
+  window: Duration(minutes: 15),
+);
+
 class DartAuth<
   TUser extends UserData,
   TLogin extends LoginData,
@@ -89,6 +99,8 @@ class DartAuth<
   final AuthSettings settings;
   final JwtCodec<TJwt> jwt;
   late PasswordHasher _passwordHasher;
+
+  late String _dummyPasswordHash;
 
   late ErrorResponses _errorResponses;
 
@@ -119,6 +131,9 @@ class DartAuth<
         (user) =>
             JwtData(id: user.id, tokenVersion: user.tokenVersion!) as TJwt;
     _passwordHasher = PasswordHasher(hashRounds: hashRounds);
+    _dummyPasswordHash = _passwordHasher.hash(
+      'dart_auth-timing-safety-dummy-password',
+    );
   }
 
   Middleware authMiddleware({
@@ -222,6 +237,12 @@ class DartAuth<
   }
 
   Future<Response> _login(Request req) async {
+    if (!loginLimiter.allow(req)) {
+      return JsonResponse.tooManyRequests(
+        _errorResponses[ErrorType.tooManyLoginAttempts],
+      );
+    }
+
     final login = await parseLoginData(req);
 
     if (login == null) {
@@ -234,18 +255,14 @@ class DartAuth<
       return findResult.error!;
     }
 
-    if (findResult.user == null || findResult.user!.passwordHash == null) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidLoginCredentials],
-      );
-    }
-
     final ok = verifyPassword(
       password: login.password,
-      hash: findResult.user!.passwordHash!,
+      hash: findResult.user?.passwordHash ?? _dummyPasswordHash,
     );
 
-    if (!ok) {
+    if (!ok ||
+        findResult.user == null ||
+        findResult.user!.passwordHash == null) {
       return JsonResponse.forbidden(
         _errorResponses[ErrorType.invalidLoginCredentials],
       );
