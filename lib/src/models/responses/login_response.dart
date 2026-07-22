@@ -9,12 +9,16 @@ class LoginResponse<TUser extends UserData> {
   final String token;
   final DateTime issuedAt;
   final DateTime expiresAt;
+  final String refreshToken;
+  final DateTime refreshExpiresAt;
   final TUser user;
 
   LoginResponse({
     required this.token,
     required this.issuedAt,
     required this.expiresAt,
+    required this.refreshToken,
+    required this.refreshExpiresAt,
     required this.user,
   });
 

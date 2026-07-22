@@ -13,6 +13,8 @@ LoginResponse<TUser> _$LoginResponseFromJson<TUser extends UserData>(
   token: json['token'] as String,
   issuedAt: DateTime.parse(json['issuedAt'] as String),
   expiresAt: DateTime.parse(json['expiresAt'] as String),
+  refreshToken: json['refreshToken'] as String,
+  refreshExpiresAt: DateTime.parse(json['refreshExpiresAt'] as String),
   user: fromJsonTUser(json['user']),
 );
 
@@ -23,5 +25,7 @@ Map<String, dynamic> _$LoginResponseToJson<TUser extends UserData>(
   'token': instance.token,
   'issuedAt': instance.issuedAt.toIso8601String(),
   'expiresAt': instance.expiresAt.toIso8601String(),
+  'refreshToken': instance.refreshToken,
+  'refreshExpiresAt': instance.refreshExpiresAt.toIso8601String(),
   'user': toJsonTUser(instance.user),
 };

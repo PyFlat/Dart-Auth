@@ -1,3 +1,5 @@
+import 'dart:isolate';
+
 import 'package:bcrypt/bcrypt.dart';
 
 class PasswordHasher {
@@ -5,11 +7,14 @@ class PasswordHasher {
 
   PasswordHasher({this.hashRounds = 12});
 
-  bool verify(String password, String hash) {
-    return BCrypt.checkpw(password, hash);
+  Future<bool> verify(String password, String hash) {
+    return Isolate.run(() => BCrypt.checkpw(password, hash));
   }
 
-  String hash(String password) {
-    return BCrypt.hashpw(password, BCrypt.gensalt(logRounds: hashRounds));
+  Future<String> hash(String password) {
+    final rounds = hashRounds;
+    return Isolate.run(
+      () => BCrypt.hashpw(password, BCrypt.gensalt(logRounds: rounds)),
+    );
   }
 }

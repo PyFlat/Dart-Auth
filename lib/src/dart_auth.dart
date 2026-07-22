@@ -11,6 +11,7 @@ import 'models/data/register_data.dart';
 import 'models/data/jwt_data.dart';
 import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
+import 'models/responses/refresh_response.dart';
 import 'password_hasher.dart';
 import 'rate_limiter.dart';
 import 'user_manager.dart';
@@ -82,7 +83,7 @@ class DartAuth<
   final JwtCodec<TJwt> jwt;
   late PasswordHasher _passwordHasher;
 
-  late String _dummyPasswordHash;
+  late Future<String> _dummyPasswordHashFuture;
 
   late ErrorResponses _errorResponses;
 
@@ -90,6 +91,7 @@ class DartAuth<
   late TRegister Function(Map<String, dynamic>) fromRegisterJson;
 
   late TJwt Function(TUser user) jwtDataFromUser;
+  late TJwt Function(TUser user) refreshJwtDataFromUser;
 
   final RateLimiter _loginLimiter;
   final RateLimiter _registerLimiter;
@@ -106,6 +108,7 @@ class DartAuth<
     TLogin Function(Map<String, dynamic>)? fromLoginJson,
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
     TJwt Function(TUser user)? jwtDataFromUser,
+    TJwt Function(TUser user)? refreshJwtDataFromUser,
     RateLimiter? loginLimiter,
     RateLimiter? registerLimiter,
     RateLimiter? passwordResetLimiter,
@@ -139,8 +142,17 @@ class DartAuth<
         jwtDataFromUser ??
         (user) =>
             JwtData(id: user.id, tokenVersion: user.tokenVersion!) as TJwt;
+    this.refreshJwtDataFromUser =
+        refreshJwtDataFromUser ??
+        (user) =>
+            JwtData(
+                  id: user.id,
+                  type: JwtType.refreshToken,
+                  tokenVersion: user.tokenVersion!,
+                )
+                as TJwt;
     _passwordHasher = PasswordHasher(hashRounds: hashRounds);
-    _dummyPasswordHash = _passwordHasher.hash(
+    _dummyPasswordHashFuture = _passwordHasher.hash(
       'dart_auth-timing-safety-dummy-password',
     );
   }
@@ -205,6 +217,7 @@ class DartAuth<
     final r = Router();
     r.post('/login', _login);
     r.post('/register', _register);
+    r.post('/refresh', _refresh);
 
     if (settings.enableEmailVerification) {
       r.get('/verify-email', _verifyEmail);
@@ -261,11 +274,14 @@ class DartAuth<
     }
   }
 
-  bool verifyPassword({required String password, required String hash}) {
+  Future<bool> verifyPassword({
+    required String password,
+    required String hash,
+  }) {
     return _passwordHasher.verify(password, hash);
   }
 
-  String hashPassword(String password) {
+  Future<String> hashPassword(String password) {
     return _passwordHasher.hash(password);
   }
 
@@ -288,9 +304,9 @@ class DartAuth<
       return findResult.error!;
     }
 
-    final ok = verifyPassword(
+    final ok = await verifyPassword(
       password: login.password,
-      hash: findResult.user?.passwordHash ?? _dummyPasswordHash,
+      hash: findResult.user?.passwordHash ?? await _dummyPasswordHashFuture,
     );
 
     if (!ok ||
@@ -308,10 +324,15 @@ class DartAuth<
     }
 
     final jwtData = jwtDataFromUser(findResult.user!);
+    final refreshData = refreshJwtDataFromUser(findResult.user!);
 
     final token = jwt.createToken(
       data: jwtData,
       duration: settings.accessTokenTTL,
+    );
+    final refreshToken = jwt.createToken(
+      data: refreshData,
+      duration: settings.refreshTokenTTL,
     );
 
     return JsonResponse.ok(
@@ -319,8 +340,58 @@ class DartAuth<
         token: token,
         issuedAt: DateTime.now(),
         expiresAt: DateTime.now().add(settings.accessTokenTTL),
+        refreshToken: refreshToken,
+        refreshExpiresAt: DateTime.now().add(settings.refreshTokenTTL),
         user: findResult.user!,
       ).toJson((user) => user.toJson()),
+    );
+  }
+
+  Future<Response> _refresh(Request req) async {
+    final fields = await _parseStringFields(req, ['refreshToken']);
+    if (fields == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final jwtData = jwt.verify(
+      token: fields['refreshToken']!,
+      type: JwtType.refreshToken,
+    );
+
+    if (jwtData == null) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidPayload],
+      );
+    }
+
+    final findResult = await userManager.findById(id: jwtData.id);
+
+    if (findResult.error != null && findResult.user == null) {
+      return findResult.error!;
+    }
+
+    if (findResult.user == null) {
+      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
+    }
+
+    if (findResult.user!.tokenVersion != jwtData.tokenVersion) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidTokenVersion],
+      );
+    }
+
+    final newAccessData = jwtDataFromUser(findResult.user!);
+    final newAccessToken = jwt.createToken(
+      data: newAccessData,
+      duration: settings.accessTokenTTL,
+    );
+
+    return JsonResponse.ok(
+      RefreshResponse(
+        token: newAccessToken,
+        issuedAt: DateTime.now(),
+        expiresAt: DateTime.now().add(settings.accessTokenTTL),
+      ).toJson(),
     );
   }
 
@@ -336,7 +407,7 @@ class DartAuth<
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
-    final hash = _passwordHasher.hash(register.password);
+    final hash = await _passwordHasher.hash(register.password);
     register.passwordHash = hash;
 
     final user = await userManager.createUser(registerData: register);
@@ -435,7 +506,7 @@ class DartAuth<
       );
     }
 
-    final hash = _passwordHasher.hash(newPassword);
+    final hash = await _passwordHasher.hash(newPassword);
 
     final ok = await userManager.onPasswordReset(
       user: result.user!,

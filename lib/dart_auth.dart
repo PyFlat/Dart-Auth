@@ -9,3 +9,4 @@ export 'src/models/data/register_data.dart';
 export 'src/models/data/user_data.dart';
 export 'src/user_manager.dart';
 export 'src/models/responses/login_response.dart';
+export 'src/models/responses/refresh_response.dart';
