@@ -70,24 +70,6 @@ enum ErrorType {
   emailNotVerified,
 }
 
-final registerLimiter = RateLimiter(
-  minInterval: Duration(seconds: 10),
-  maxPerWindow: 5,
-  window: Duration(hours: 1),
-);
-
-final passwordResetLimiter = RateLimiter(
-  minInterval: Duration(seconds: 30),
-  maxPerWindow: 5,
-  window: Duration(hours: 1),
-);
-
-final loginLimiter = RateLimiter(
-  minInterval: Duration(seconds: 1),
-  maxPerWindow: 10,
-  window: Duration(minutes: 15),
-);
-
 class DartAuth<
   TUser extends UserData,
   TLogin extends LoginData,
@@ -109,6 +91,10 @@ class DartAuth<
 
   late TJwt Function(TUser user) jwtDataFromUser;
 
+  final RateLimiter _loginLimiter;
+  final RateLimiter _registerLimiter;
+  final RateLimiter _passwordResetLimiter;
+
   static const jwtContextKey = 'jwt';
 
   DartAuth({
@@ -120,7 +106,30 @@ class DartAuth<
     TLogin Function(Map<String, dynamic>)? fromLoginJson,
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
     TJwt Function(TUser user)? jwtDataFromUser,
-  }) {
+    RateLimiter? loginLimiter,
+    RateLimiter? registerLimiter,
+    RateLimiter? passwordResetLimiter,
+  }) : _loginLimiter =
+           loginLimiter ??
+           RateLimiter(
+             minInterval: Duration(seconds: 1),
+             maxPerWindow: 10,
+             window: Duration(minutes: 15),
+           ),
+       _registerLimiter =
+           registerLimiter ??
+           RateLimiter(
+             minInterval: Duration(seconds: 10),
+             maxPerWindow: 5,
+             window: Duration(hours: 1),
+           ),
+       _passwordResetLimiter =
+           passwordResetLimiter ??
+           RateLimiter(
+             minInterval: Duration(seconds: 30),
+             maxPerWindow: 5,
+             window: Duration(hours: 1),
+           ) {
     _errorResponses = errorResponses ?? ErrorResponses.defaults();
     this.fromLoginJson =
         fromLoginJson ?? (json) => LoginData.fromJson(json) as TLogin;
@@ -223,7 +232,31 @@ class DartAuth<
       final data = jsonDecode(body);
       return fromRegisterJson(data);
     } catch (e) {
-      print(e);
+      return null;
+    }
+  }
+
+  Future<Map<String, String>?> _parseStringFields(
+    Request req,
+    List<String> fields,
+  ) async {
+    try {
+      final body = await req.readAsString();
+      final data = jsonDecode(body);
+      if (data is! Map<String, dynamic>) {
+        return null;
+      }
+
+      final result = <String, String>{};
+      for (final field in fields) {
+        final value = data[field];
+        if (value is! String) {
+          return null;
+        }
+        result[field] = value;
+      }
+      return result;
+    } catch (e) {
       return null;
     }
   }
@@ -237,7 +270,7 @@ class DartAuth<
   }
 
   Future<Response> _login(Request req) async {
-    if (!loginLimiter.allow(req)) {
+    if (!_loginLimiter.allow(req)) {
       return JsonResponse.tooManyRequests(
         _errorResponses[ErrorType.tooManyLoginAttempts],
       );
@@ -292,7 +325,7 @@ class DartAuth<
   }
 
   Future<Response> _register(Request req) async {
-    if (!registerLimiter.allow(req)) {
+    if (!_registerLimiter.allow(req)) {
       return JsonResponse.tooManyRequests(
         _errorResponses[ErrorType.tooManyRegistrationAttempts],
       );
@@ -347,21 +380,18 @@ class DartAuth<
   }
 
   Future<Response> _requestPasswordReset(Request req) async {
-    if (!passwordResetLimiter.allow(req)) {
+    if (!_passwordResetLimiter.allow(req)) {
       return JsonResponse.tooManyRequests(
         _errorResponses[ErrorType.tooManyPasswordResetAttempts],
       );
     }
 
-    final data = await req.readAsString();
-    final jsonData = jsonDecode(data);
-    final id = jsonData['id'];
-
-    if (id == null) {
+    final fields = await _parseStringFields(req, ['id']);
+    if (fields == null) {
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
-    final result = await userManager.findById(id: id);
+    final result = await userManager.findById(id: fields['id']!);
 
     if (result.user == null) {
       return JsonResponse.ok({'message': 'Password reset requested'});
@@ -373,15 +403,13 @@ class DartAuth<
   }
 
   Future<Response> _resetPassword(Request req) async {
-    final data = await req.readAsString();
-    final jsonData = jsonDecode(data);
-
-    final token = jsonData['token'];
-    final newPassword = jsonData['password'];
-
-    if (token == null || newPassword == null) {
+    final fields = await _parseStringFields(req, ['token', 'password']);
+    if (fields == null) {
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
+
+    final token = fields['token']!;
+    final newPassword = fields['password']!;
 
     final jwtData = jwt.verify(token: token, type: JwtType.passwordResetToken);
 
@@ -412,6 +440,7 @@ class DartAuth<
     final ok = await userManager.onPasswordReset(
       user: result.user!,
       newPasswordHash: hash,
+      newTokenVersion: (result.user!.tokenVersion ?? 0) + 1,
     );
 
     if (!ok) {

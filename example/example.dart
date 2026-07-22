@@ -50,7 +50,18 @@ class UserManagerImpl extends UserManager<UserData, RegisterData> {
   Future<bool> onPasswordReset({
     required UserData user,
     required String newPasswordHash,
+    required int newTokenVersion,
   }) async {
+    final index = _users.indexWhere((u) => u.id == user.id);
+    if (index == -1) {
+      return false;
+    }
+    _users[index] = UserData(
+      id: user.id,
+      passwordHash: newPasswordHash,
+      tokenVersion: newTokenVersion,
+      emailVerified: user.emailVerified,
+    );
     return true;
   }
 }

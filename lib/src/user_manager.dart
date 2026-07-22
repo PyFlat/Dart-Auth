@@ -20,5 +20,6 @@ abstract class UserManager<
   Future<bool> onPasswordReset({
     required TUser user,
     required String newPasswordHash,
+    required int newTokenVersion,
   });
 }
