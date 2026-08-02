@@ -431,8 +431,9 @@ class DartAuth<
     );
 
     if (jwtData == null) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidPayload],
+      return Response.unauthorized(
+        settings.emailVerificationSettings.failureHtml,
+        headers: {'Content-Type': 'text/html'},
       );
     }
 
@@ -440,12 +441,12 @@ class DartAuth<
 
     if (!ok) {
       return Response.unauthorized(
-        EmailVerificationSettings.failureHtml,
+        settings.emailVerificationSettings.failureHtml,
         headers: {'Content-Type': 'text/html'},
       );
     }
     return Response.ok(
-      EmailVerificationSettings.successHtml,
+      settings.emailVerificationSettings.successHtml,
       headers: {'Content-Type': 'text/html'},
     );
   }

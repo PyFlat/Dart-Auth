@@ -4,6 +4,7 @@ class AuthSettings {
   final Duration accessTokenTTL;
   final Duration refreshTokenTTL;
   final Duration passwordResetTokenTTL;
+  final EmailVerificationSettings emailVerificationSettings;
 
   const AuthSettings({
     this.enableEmailVerification = false,
@@ -11,11 +12,20 @@ class AuthSettings {
     this.accessTokenTTL = const Duration(minutes: 60),
     this.refreshTokenTTL = const Duration(days: 30),
     this.passwordResetTokenTTL = const Duration(minutes: 30),
+    this.emailVerificationSettings = const EmailVerificationSettings(),
   });
 }
 
 class EmailVerificationSettings {
-  static const String successHtml = '''
+  final String successHtml;
+  final String failureHtml;
+
+  const EmailVerificationSettings({
+    this.successHtml = _defaultSuccessHtml,
+    this.failureHtml = _defaultFailureHtml,
+  });
+
+  static const String _defaultSuccessHtml = '''
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -70,7 +80,7 @@ class EmailVerificationSettings {
 </html>
 ''';
 
-  static const String failureHtml = '''
+  static const String _defaultFailureHtml = '''
 <!DOCTYPE html>
 <html lang="en">
 <head>
