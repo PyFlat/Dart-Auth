@@ -13,7 +13,6 @@ import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
 import 'models/responses/refresh_response.dart';
 import 'password_hasher.dart';
-import 'rate_limiter.dart';
 import 'user_manager.dart';
 
 typedef ErrorPayload = Object;
