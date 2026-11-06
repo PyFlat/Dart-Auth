@@ -25,4 +25,5 @@ const _$JwtTypeEnumMap = {
   JwtType.refreshToken: 'refreshToken',
   JwtType.emailVerificationToken: 'emailVerificationToken',
   JwtType.passwordResetToken: 'passwordResetToken',
+  JwtType.twoFactorChallengeToken: 'twoFactorChallengeToken',
 };

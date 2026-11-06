@@ -8,12 +8,18 @@ class UserData {
   final String? passwordHash;
   int? tokenVersion;
   bool? emailVerified;
+  bool? twoFactorEnabled;
+
+  @JsonKey(includeToJson: false)
+  final String? totpSecret;
 
   UserData({
     required this.id,
     this.passwordHash,
     this.tokenVersion,
     this.emailVerified,
+    this.twoFactorEnabled,
+    this.totpSecret,
   });
 
   factory UserData.fromJson(Map<String, dynamic> json) =>

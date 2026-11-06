@@ -5,6 +5,7 @@ class AuthSettings {
   final Duration refreshTokenTTL;
   final Duration passwordResetTokenTTL;
   final EmailVerificationSettings emailVerificationSettings;
+  final TwoFactorSettings twoFactorSettings;
 
   const AuthSettings({
     this.enableEmailVerification = false,
@@ -13,6 +14,21 @@ class AuthSettings {
     this.refreshTokenTTL = const Duration(days: 30),
     this.passwordResetTokenTTL = const Duration(minutes: 30),
     this.emailVerificationSettings = const EmailVerificationSettings(),
+    this.twoFactorSettings = const TwoFactorSettings(),
+  });
+}
+
+class TwoFactorSettings {
+  final String? issuer;
+  final Duration challengeTokenTTL;
+  final int allowedDriftSteps;
+  final int recoveryCodeCount;
+
+  const TwoFactorSettings({
+    this.issuer,
+    this.challengeTokenTTL = const Duration(minutes: 5),
+    this.allowedDriftSteps = 1,
+    this.recoveryCodeCount = 10,
   });
 }
 

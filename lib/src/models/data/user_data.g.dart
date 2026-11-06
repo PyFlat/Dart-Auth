@@ -11,6 +11,8 @@ UserData _$UserDataFromJson(Map<String, dynamic> json) => UserData(
   passwordHash: json['passwordHash'] as String?,
   tokenVersion: (json['tokenVersion'] as num?)?.toInt(),
   emailVerified: json['emailVerified'] as bool?,
+  twoFactorEnabled: json['twoFactorEnabled'] as bool?,
+  totpSecret: json['totpSecret'] as String?,
 );
 
 Map<String, dynamic> _$UserDataToJson(UserData instance) => <String, dynamic>{
@@ -18,4 +20,5 @@ Map<String, dynamic> _$UserDataToJson(UserData instance) => <String, dynamic>{
   'passwordHash': instance.passwordHash,
   'tokenVersion': instance.tokenVersion,
   'emailVerified': instance.emailVerified,
+  'twoFactorEnabled': instance.twoFactorEnabled,
 };

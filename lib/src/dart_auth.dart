@@ -12,7 +12,9 @@ import 'models/data/jwt_data.dart';
 import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
 import 'models/responses/refresh_response.dart';
+import 'models/responses/two_factor_responses.dart';
 import 'password_hasher.dart';
+import 'totp.dart';
 import 'user_manager.dart';
 
 typedef ErrorPayload = Object;
@@ -46,6 +48,18 @@ class ErrorResponses {
         'error':
             'Email not verified. Please verify your email before logging in.',
       },
+      ErrorType.invalidTwoFactorCode: const {
+        'error': 'Invalid two-factor code',
+      },
+      ErrorType.tooManyTwoFactorAttempts: const {
+        'error': 'Too many two-factor attempts. Please try again later.',
+      },
+      ErrorType.twoFactorAlreadyEnabled: const {
+        'error': 'Two-factor authentication is already enabled',
+      },
+      ErrorType.twoFactorNotEnabled: const {
+        'error': 'Two-factor authentication is not enabled',
+      },
     });
   }
 
@@ -68,6 +82,10 @@ enum ErrorType {
   tooManyPasswordResetAttempts,
   tooManyLoginAttempts,
   emailNotVerified,
+  invalidTwoFactorCode,
+  tooManyTwoFactorAttempts,
+  twoFactorAlreadyEnabled,
+  twoFactorNotEnabled,
 }
 
 class DartAuth<
@@ -91,12 +109,15 @@ class DartAuth<
 
   late TJwt Function(TUser user) jwtDataFromUser;
   late TJwt Function(TUser user) refreshJwtDataFromUser;
+  late TJwt Function(TUser user) twoFactorJwtDataFromUser;
 
   final RateLimiter _loginLimiter;
   final RateLimiter _registerLimiter;
   final RateLimiter _passwordResetLimiter;
+  final RateLimiter _twoFactorLimiter;
 
   static const jwtContextKey = 'jwt';
+  static const twoFactorUserContextKey = 'dart_auth.two_factor_user';
 
   DartAuth({
     required this.userManager,
@@ -108,9 +129,11 @@ class DartAuth<
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
     TJwt Function(TUser user)? jwtDataFromUser,
     TJwt Function(TUser user)? refreshJwtDataFromUser,
+    TJwt Function(TUser user)? twoFactorJwtDataFromUser,
     RateLimiter? loginLimiter,
     RateLimiter? registerLimiter,
     RateLimiter? passwordResetLimiter,
+    RateLimiter? twoFactorLimiter,
   }) : _loginLimiter =
            loginLimiter ??
            RateLimiter(
@@ -131,6 +154,15 @@ class DartAuth<
              minInterval: Duration(seconds: 30),
              maxPerWindow: 5,
              window: Duration(hours: 1),
+           ),
+       _twoFactorLimiter =
+           twoFactorLimiter ??
+           RateLimiter(
+             minInterval: Duration(seconds: 1),
+             maxPerWindow: 10,
+             window: Duration(minutes: 15),
+             getIpFromRequest: (req) =>
+                 req.context[twoFactorUserContextKey] as String?,
            ) {
     _errorResponses = errorResponses ?? ErrorResponses.defaults();
     this.fromLoginJson =
@@ -147,6 +179,15 @@ class DartAuth<
             JwtData(
                   id: user.id,
                   type: JwtType.refreshToken,
+                  tokenVersion: user.tokenVersion!,
+                )
+                as TJwt;
+    this.twoFactorJwtDataFromUser =
+        twoFactorJwtDataFromUser ??
+        (user) =>
+            JwtData(
+                  id: user.id,
+                  type: JwtType.twoFactorChallengeToken,
                   tokenVersion: user.tokenVersion!,
                 )
                 as TJwt;
@@ -224,6 +265,14 @@ class DartAuth<
 
     r.post('/request-password-reset', _requestPasswordReset);
     r.post('/reset-password', _resetPassword);
+
+    if (settings.enable2FA) {
+      final protected = authMiddleware();
+      r.post('/2fa/verify', _verifyTwoFactor);
+      r.post('/2fa/setup', protected(_setupTwoFactor));
+      r.post('/2fa/enable', protected(_enableTwoFactor));
+      r.post('/2fa/disable', protected(_disableTwoFactor));
+    }
 
     return r;
   }
@@ -322,8 +371,25 @@ class DartAuth<
       );
     }
 
-    final jwtData = jwtDataFromUser(findResult.user!);
-    final refreshData = refreshJwtDataFromUser(findResult.user!);
+    if (settings.enable2FA && findResult.user!.twoFactorEnabled == true) {
+      final ttl = settings.twoFactorSettings.challengeTokenTTL;
+      return JsonResponse.ok(
+        TwoFactorChallengeResponse(
+          challengeToken: jwt.createToken(
+            data: twoFactorJwtDataFromUser(findResult.user!),
+            duration: ttl,
+          ),
+          expiresAt: DateTime.now().add(ttl),
+        ).toJson(),
+      );
+    }
+
+    return _issueTokens(findResult.user!);
+  }
+
+  Response _issueTokens(TUser user) {
+    final jwtData = jwtDataFromUser(user);
+    final refreshData = refreshJwtDataFromUser(user);
 
     final token = jwt.createToken(
       data: jwtData,
@@ -341,9 +407,270 @@ class DartAuth<
         expiresAt: DateTime.now().add(settings.accessTokenTTL),
         refreshToken: refreshToken,
         refreshExpiresAt: DateTime.now().add(settings.refreshTokenTTL),
-        user: findResult.user!,
+        user: user,
       ).toJson((user) => user.toJson()),
     );
+  }
+
+  bool _allowTwoFactorAttempt(Request req, String userId) {
+    return _twoFactorLimiter.allow(
+      req.change(context: {twoFactorUserContextKey: userId}),
+    );
+  }
+
+  Response _tooManyTwoFactorAttempts() {
+    return JsonResponse.tooManyRequests(
+      _errorResponses[ErrorType.tooManyTwoFactorAttempts],
+    );
+  }
+
+  int? _matchTotp(TUser user, String code) {
+    final secret = user.totpSecret;
+    if (secret == null) {
+      return null;
+    }
+    return Totp.matchCounter(
+      secret: secret,
+      code: code,
+      driftSteps: settings.twoFactorSettings.allowedDriftSteps,
+    );
+  }
+
+  Future<bool> _verifySecondFactor(TUser user, String code) async {
+    final normalized = Totp.normalizeCode(code);
+
+    if (normalized.length != Totp.digits) {
+      return userManager.consumeRecoveryCode(
+        user: user,
+        codeHash: Totp.hashRecoveryCode(normalized),
+      );
+    }
+
+    final counter = _matchTotp(user, normalized);
+    if (counter == null) {
+      return false;
+    }
+    return userManager.consumeTotpCounter(user: user, counter: counter);
+  }
+
+  Future<UserOrError<TUser>> _authenticatedUser(Request req) async {
+    final payload = req.context[jwtContextKey] as TJwt;
+    final result = await userManager.findById(id: payload.id);
+
+    if (result.error != null || result.user != null) {
+      return result;
+    }
+    return (
+      user: null,
+      error: JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]),
+    );
+  }
+
+  Future<bool> _isPasswordCorrect(TUser user, String password) async {
+    final hash = user.passwordHash;
+    return hash != null && await verifyPassword(password: password, hash: hash);
+  }
+
+  Future<Response> _verifyTwoFactor(Request req) async {
+    final fields = await _parseStringFields(req, ['challengeToken', 'code']);
+    if (fields == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final jwtData = jwt.verify(
+      token: fields['challengeToken']!,
+      type: JwtType.twoFactorChallengeToken,
+    );
+
+    if (jwtData == null) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidPayload],
+      );
+    }
+
+    if (!_allowTwoFactorAttempt(req, jwtData.id)) {
+      return _tooManyTwoFactorAttempts();
+    }
+
+    final result = await userManager.findById(id: jwtData.id);
+
+    if (result.error != null) {
+      return result.error!;
+    }
+
+    if (result.user == null) {
+      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
+    }
+
+    final user = result.user!;
+
+    if (user.tokenVersion != jwtData.tokenVersion) {
+      return JsonResponse.unauthorized(
+        _errorResponses[ErrorType.invalidTokenVersion],
+      );
+    }
+
+    if (user.twoFactorEnabled != true) {
+      return JsonResponse.conflict(
+        _errorResponses[ErrorType.twoFactorNotEnabled],
+      );
+    }
+
+    if (!await _verifySecondFactor(user, fields['code']!)) {
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidTwoFactorCode],
+      );
+    }
+
+    return _issueTokens(user);
+  }
+
+  Future<Response> _setupTwoFactor(Request req) async {
+    final fields = await _parseStringFields(req, ['password']);
+    if (fields == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final result = await _authenticatedUser(req);
+    if (result.error != null) {
+      return result.error!;
+    }
+    final user = result.user!;
+
+    if (!_allowTwoFactorAttempt(req, user.id)) {
+      return _tooManyTwoFactorAttempts();
+    }
+
+    if (user.twoFactorEnabled == true) {
+      return JsonResponse.conflict(
+        _errorResponses[ErrorType.twoFactorAlreadyEnabled],
+      );
+    }
+
+    if (!await _isPasswordCorrect(user, fields['password']!)) {
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidLoginCredentials],
+      );
+    }
+
+    final secret = Totp.generateSecret();
+
+    if (!await userManager.onTwoFactorSetup(user: user, secret: secret)) {
+      return JsonResponse.internalServerError(
+        _errorResponses[ErrorType.internalServerError],
+      );
+    }
+
+    return JsonResponse.ok(
+      TwoFactorSetupResponse(
+        secret: secret,
+        otpauthUri: Totp.otpauthUri(
+          issuer: settings.twoFactorSettings.issuer ?? jwt.issuer,
+          account: user.id,
+          secret: secret,
+        ),
+      ).toJson(),
+    );
+  }
+
+  Future<Response> _enableTwoFactor(Request req) async {
+    final fields = await _parseStringFields(req, ['code']);
+    if (fields == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final result = await _authenticatedUser(req);
+    if (result.error != null) {
+      return result.error!;
+    }
+    final user = result.user!;
+
+    if (!_allowTwoFactorAttempt(req, user.id)) {
+      return _tooManyTwoFactorAttempts();
+    }
+
+    if (user.twoFactorEnabled == true) {
+      return JsonResponse.conflict(
+        _errorResponses[ErrorType.twoFactorAlreadyEnabled],
+      );
+    }
+
+    if (user.totpSecret == null) {
+      return JsonResponse.conflict(
+        _errorResponses[ErrorType.twoFactorNotEnabled],
+      );
+    }
+
+    final counter = _matchTotp(user, Totp.normalizeCode(fields['code']!));
+    if (counter == null) {
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidTwoFactorCode],
+      );
+    }
+
+    final recoveryCodes = List.generate(
+      settings.twoFactorSettings.recoveryCodeCount,
+      (_) => Totp.generateRecoveryCode(),
+    );
+
+    final ok = await userManager.onTwoFactorEnabled(
+      user: user,
+      recoveryCodeHashes: recoveryCodes.map(Totp.hashRecoveryCode).toList(),
+      totpCounter: counter,
+    );
+
+    if (!ok) {
+      return JsonResponse.internalServerError(
+        _errorResponses[ErrorType.internalServerError],
+      );
+    }
+
+    return JsonResponse.ok(
+      TwoFactorEnableResponse(recoveryCodes: recoveryCodes).toJson(),
+    );
+  }
+
+  Future<Response> _disableTwoFactor(Request req) async {
+    final fields = await _parseStringFields(req, ['password', 'code']);
+    if (fields == null) {
+      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+    }
+
+    final result = await _authenticatedUser(req);
+    if (result.error != null) {
+      return result.error!;
+    }
+    final user = result.user!;
+
+    if (!_allowTwoFactorAttempt(req, user.id)) {
+      return _tooManyTwoFactorAttempts();
+    }
+
+    if (user.twoFactorEnabled != true) {
+      return JsonResponse.conflict(
+        _errorResponses[ErrorType.twoFactorNotEnabled],
+      );
+    }
+
+    if (!await _isPasswordCorrect(user, fields['password']!)) {
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidLoginCredentials],
+      );
+    }
+
+    if (!await _verifySecondFactor(user, fields['code']!)) {
+      return JsonResponse.forbidden(
+        _errorResponses[ErrorType.invalidTwoFactorCode],
+      );
+    }
+
+    if (!await userManager.onTwoFactorDisabled(user: user)) {
+      return JsonResponse.internalServerError(
+        _errorResponses[ErrorType.internalServerError],
+      );
+    }
+
+    return JsonResponse.ok({'message': 'Two-factor authentication disabled'});
   }
 
   Future<Response> _refresh(Request req) async {

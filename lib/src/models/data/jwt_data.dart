@@ -7,6 +7,7 @@ enum JwtType {
   refreshToken,
   emailVerificationToken,
   passwordResetToken,
+  twoFactorChallengeToken,
 }
 
 @JsonSerializable()
