@@ -10,7 +10,6 @@ environment:
 dependencies:
   bcrypt: ^1.2.0
   crypto: ^3.0.8
-  dart_jsonwebtoken: ^3.4.1
   json_annotation: ^4.12.0
   pyflat_shared_utils: ^0.0.11
   shelf: ^1.4.3
