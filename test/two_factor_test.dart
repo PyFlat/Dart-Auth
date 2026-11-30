@@ -144,7 +144,10 @@ _Auth _buildAuth(
 }) => _Auth(
   userManager: manager,
   settings: AuthSettings(enable2FA: enable2FA),
-  jwt: JwtCodec(secret: 'test-secret', issuer: 'test-issuer'),
+  jwt: JwtCodec(
+    secret: 'test-secret-with-at-least-32-bytes',
+    issuer: 'test-issuer',
+  ),
   hashRounds: 4,
   loginLimiter: _openLimiter(),
   twoFactorLimiter: twoFactorLimiter ?? _openLimiter(),
@@ -526,7 +529,10 @@ void main() {
       final limited = _Auth(
         userManager: manager,
         settings: const AuthSettings(enable2FA: true),
-        jwt: JwtCodec(secret: 'test-secret', issuer: 'test-issuer'),
+        jwt: JwtCodec(
+          secret: 'test-secret-with-at-least-32-bytes',
+          issuer: 'test-issuer',
+        ),
         hashRounds: 4,
       );
       final challenge = await login();

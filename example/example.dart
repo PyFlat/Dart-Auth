@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dart_auth/dart_auth.dart';
 import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
@@ -16,7 +17,7 @@ class UserManagerImpl extends UserManager<UserData, RegisterData> {
         return (user: user, error: null);
       }
     }
-    return (user: null, error: Response.notFound("User not found"));
+    return (user: null, error: null);
   }
 
   @override
@@ -82,7 +83,10 @@ void main() async {
   final auth = DartAuth(
     userManager: userManager,
     settings: AuthSettings(enableEmailVerification: true),
-    jwt: JwtCodec(secret: "asdf", issuer: "fsda", fromJson: JwtData.fromJson),
+    jwt: JwtCodec(
+      secret: Platform.environment['JWT_SECRET']!,
+      issuer: 'dart_auth-example',
+    ),
   );
 
   Router buildPublicApiRouter() {
@@ -115,16 +119,11 @@ void main() async {
     router.mount(
       '/get-verification-link',
       (Router()..get('/', (Request request) async {
-            final jwtData = request.jwtPayload;
+            final user = (await userManager.findById(
+              id: request.jwtPayload.id,
+            )).user!;
 
-            final verificationToken = auth.jwt.createToken(
-              data: JwtData(
-                id: jwtData.id,
-                type: JwtType.emailVerificationToken,
-                tokenVersion: -1,
-              ),
-              duration: const Duration(hours: 24),
-            );
+            final verificationToken = auth.createEmailVerificationToken(user);
 
             final verificationLink =
                 'http://localhost:8080/api/v1/auth/verify-email?token=$verificationToken';

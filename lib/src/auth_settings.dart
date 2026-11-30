@@ -4,6 +4,8 @@ class AuthSettings {
   final Duration accessTokenTTL;
   final Duration refreshTokenTTL;
   final Duration passwordResetTokenTTL;
+  final Duration emailVerificationTokenTTL;
+  final int maxBodyBytes;
   final EmailVerificationSettings emailVerificationSettings;
   final TwoFactorSettings twoFactorSettings;
 
@@ -13,6 +15,8 @@ class AuthSettings {
     this.accessTokenTTL = const Duration(minutes: 60),
     this.refreshTokenTTL = const Duration(days: 30),
     this.passwordResetTokenTTL = const Duration(minutes: 30),
+    this.emailVerificationTokenTTL = const Duration(hours: 1),
+    this.maxBodyBytes = 64 * 1024,
     this.emailVerificationSettings = const EmailVerificationSettings(),
     this.twoFactorSettings = const TwoFactorSettings(),
   });

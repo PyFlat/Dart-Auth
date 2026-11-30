@@ -4,14 +4,14 @@ import 'package:crypto/crypto.dart';
 import 'package:dart_auth/dart_auth.dart';
 import 'package:test/test.dart';
 
-const _secret = 'test-secret';
+const _secret = 'test-secret-with-at-least-32-bytes';
 const _issuer = 'test-issuer';
 
 // Signed by dart_jsonwebtoken 3.4.1, expires in 2126.
 const _legacyToken =
     'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.'
-    'eyJpZCI6InVzZXItMSIsInR5cGUiOiJyZWZyZXNoVG9rZW4iLCJ0b2tlblZlcnNpb24iOjMsImlhdCI6MTc5NTcyMjAyMywiZXhwIjo0OTQ5MzIyMDIzLCJpc3MiOiJ0ZXN0LWlzc3VlciJ9.'
-    'cWK302dNwbcvMibDuShQK4qgrHsW5T-qvGPFl-I_ROI';
+    'eyJpZCI6InVzZXItMSIsInR5cGUiOiJyZWZyZXNoVG9rZW4iLCJ0b2tlblZlcnNpb24iOjMsImlhdCI6MTc5NTg3NjQxOCwiZXhwIjo0OTQ5NDc2NDE4LCJpc3MiOiJ0ZXN0LWlzc3VlciJ9.'
+    'NJVM0q7KOjFBBVQk6-5kHDkUhENU9Ic3gFzgMCm65XY';
 
 String _b64(Object json) =>
     base64Url.encode(utf8.encode(jsonEncode(json))).replaceAll('=', '');
@@ -105,6 +105,23 @@ void main() {
     expect(
       codec.verify(token: _token(payload), type: JwtType.accessToken),
       isNull,
+    );
+  });
+
+  test('rejects a token without expiry', () {
+    expect(
+      codec.verify(
+        token: _token(_payload()..remove('exp')),
+        type: JwtType.accessToken,
+      ),
+      isNull,
+    );
+  });
+
+  test('refuses secrets shorter than 32 bytes', () {
+    expect(
+      () => JwtCodec(secret: 'too-short', issuer: _issuer),
+      throwsArgumentError,
     );
   });
 

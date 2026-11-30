@@ -10,12 +10,20 @@ class JwtCodec<TJwtData extends JwtData> {
   late TJwtData Function(Map<String, dynamic>) fromJson;
 
   static final _header = _encode(utf8.encode('{"alg":"HS256","typ":"JWT"}'));
+  static const minSecretBytes = 32;
 
   JwtCodec({
     required this.secret,
     required this.issuer,
     TJwtData Function(Map<String, dynamic>)? fromJson,
   }) {
+    if (utf8.encode(secret).length < minSecretBytes) {
+      throw ArgumentError.value(
+        '<hidden>',
+        'secret',
+        'must be at least $minSecretBytes bytes long',
+      );
+    }
     this.fromJson = fromJson ?? (json) => JwtData.fromJson(json) as TJwtData;
   }
 
@@ -53,7 +61,7 @@ class JwtCodec<TJwtData extends JwtData> {
 
       final now = _seconds(DateTime.now().toUtc());
       final exp = payload['exp'];
-      if (exp != null && (exp is! num || exp < now)) return null;
+      if (exp is! num || exp < now) return null;
       final nbf = payload['nbf'];
       if (nbf != null && (nbf is! num || nbf > now)) return null;
       if (payload['iss'] != issuer) return null;

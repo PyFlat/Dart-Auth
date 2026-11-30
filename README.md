@@ -12,7 +12,7 @@
 You bring the user storage, dart_auth brings the routes, the tokens and the security details.
 
 - 🔑 Login, registration, refresh tokens, password reset and email verification
-- 🛡️ Middleware for protected routes, with `Bearer` header or `?token=` for browser WebSockets
+- 🛡️ Middleware for protected routes, with `Bearer` header, `?token=` only where you allow it
 - 📱 Optional two-factor authentication that works with any authenticator app
 - 🚦 Rate limiting, bcrypt in an isolate and timing-safe logins out of the box
 - 🔁 Token versions: raise one number and the user is signed out everywhere
@@ -70,6 +70,10 @@ await serve(Cascade().add(public.call).add(protected).handler, 'localhost', 8080
 ```
 
 Inside protected handlers, `request.context[DartAuth.jwtContextKey]` holds the token data with the user id.
+
+The JWT secret must be at least 32 bytes long, otherwise `JwtCodec` throws. Tokens are only read from the
+`Authorization` header. Browser WebSockets can't set headers, so allow `?token=` just for that route with
+`auth.authMiddleware(allowQueryToken: true)`.
 
 > [!IMPORTANT]
 > Return `(user: null, error: null)` from `findById` for unknown users, so the login can't tell them apart from a
@@ -131,14 +135,15 @@ All bodies are JSON. Paths are relative to where you mount `authRouter`.
 Create the token in `sendPasswordResetMessage` and put it into the link you mail:
 
 ```dart
-final token = auth.jwt.createToken(
-  data: JwtData(id: user.id, type: JwtType.passwordResetToken, tokenVersion: user.tokenVersion ?? 0),
-  duration: auth.settings.passwordResetTokenTTL,
-);
+final token = auth.createPasswordResetToken(user);
 ```
 
-Verification links work the same with `JwtType.emailVerificationToken` and point to `GET /verify-email?token=...`.
-Its success and failure pages can be replaced through `EmailVerificationSettings`.
+Verification links use `auth.createEmailVerificationToken(user)` and point to `GET /verify-email?token=...`.
+Both tokens stop working once the user's `tokenVersion` changes, so raise it when the email address changes.
+The success and failure pages can be replaced through `EmailVerificationSettings`.
+
+`/request-password-reset` doesn't wait for `sendPasswordResetMessage` and ignores its errors, so the response time
+doesn't reveal which users exist. Log failures inside the hook.
 
 </details>
 
@@ -170,6 +175,8 @@ The two `consume` hooks are what stops a code from being used twice.
 | `AuthSettings.accessTokenTTL` | 60 minutes |
 | `AuthSettings.refreshTokenTTL` | 30 days |
 | `AuthSettings.passwordResetTokenTTL` | 30 minutes |
+| `AuthSettings.emailVerificationTokenTTL` | 1 hour |
+| `AuthSettings.maxBodyBytes` | 64 KiB |
 | `TwoFactorSettings.challengeTokenTTL` | 5 minutes |
 | `TwoFactorSettings.allowedDriftSteps` | 1 (30 seconds each way) |
 | `TwoFactorSettings.recoveryCodeCount` | 10 |
@@ -185,7 +192,8 @@ errorResponses: ErrorResponses.defaults().override({
 ```
 
 Need extra fields? Extend `UserData`, `LoginData`, `RegisterData` or `JwtData` and pass the matching `fromLoginJson`,
-`fromRegisterJson`, `jwtDataFromUser` (and its refresh and two-factor variants) and `JwtCodec.fromJson`.
+`fromRegisterJson`, `jwtDataFor` and `JwtCodec.fromJson`. `UserData.toJson` leaves out `passwordHash` and
+`tokenVersion`, keep it that way when you override it, the user is part of the login response.
 
 </details>
 

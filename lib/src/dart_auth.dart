@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
 import 'package:shelf/shelf.dart';
@@ -107,6 +109,7 @@ class DartAuth<
   late TLogin Function(Map<String, dynamic>) fromLoginJson;
   late TRegister Function(Map<String, dynamic>) fromRegisterJson;
 
+  late TJwt Function(TUser user, JwtType type) jwtDataFor;
   late TJwt Function(TUser user) jwtDataFromUser;
   late TJwt Function(TUser user) refreshJwtDataFromUser;
   late TJwt Function(TUser user) twoFactorJwtDataFromUser;
@@ -127,6 +130,7 @@ class DartAuth<
     ErrorResponses? errorResponses,
     TLogin Function(Map<String, dynamic>)? fromLoginJson,
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
+    TJwt Function(TUser user, JwtType type)? jwtDataFor,
     TJwt Function(TUser user)? jwtDataFromUser,
     TJwt Function(TUser user)? refreshJwtDataFromUser,
     TJwt Function(TUser user)? twoFactorJwtDataFromUser,
@@ -169,48 +173,39 @@ class DartAuth<
         fromLoginJson ?? (json) => LoginData.fromJson(json) as TLogin;
     this.fromRegisterJson =
         fromRegisterJson ?? (json) => RegisterData.fromJson(json) as TRegister;
+    this.jwtDataFor =
+        jwtDataFor ??
+        (user, type) =>
+            JwtData(id: user.id, type: type, tokenVersion: user.tokenVersion!)
+                as TJwt;
     this.jwtDataFromUser =
-        jwtDataFromUser ??
-        (user) =>
-            JwtData(id: user.id, tokenVersion: user.tokenVersion!) as TJwt;
+        jwtDataFromUser ?? (user) => this.jwtDataFor(user, JwtType.accessToken);
     this.refreshJwtDataFromUser =
         refreshJwtDataFromUser ??
-        (user) =>
-            JwtData(
-                  id: user.id,
-                  type: JwtType.refreshToken,
-                  tokenVersion: user.tokenVersion!,
-                )
-                as TJwt;
+        (user) => this.jwtDataFor(user, JwtType.refreshToken);
     this.twoFactorJwtDataFromUser =
         twoFactorJwtDataFromUser ??
-        (user) =>
-            JwtData(
-                  id: user.id,
-                  type: JwtType.twoFactorChallengeToken,
-                  tokenVersion: user.tokenVersion!,
-                )
-                as TJwt;
+        (user) => this.jwtDataFor(user, JwtType.twoFactorChallengeToken);
     _passwordHasher = PasswordHasher(hashRounds: hashRounds);
     _dummyPasswordHashFuture = _passwordHasher.hash(
       'dart_auth-timing-safety-dummy-password',
     );
   }
 
+  /// [allowQueryToken] also accepts the token as `?token=`, for browser
+  /// WebSockets and links. Only enable it where a header is impossible, URLs
+  /// end up in logs and browser history.
   Middleware authMiddleware({
     List<String> excludeEmailVerifiedPaths = const [],
+    bool allowQueryToken = false,
   }) {
     return (Handler innerHandler) {
       return (Request request) async {
-        String? token = request.url.queryParameters['token'];
+        final token = _extractToken(request, allowQueryToken: allowQueryToken);
         if (token == null) {
-          final header = request.headers['authorization'];
-          if (header == null || !header.startsWith('Bearer ')) {
-            return JsonResponse.unauthorized(
-              _errorResponses[ErrorType.missingToken],
-            );
-          }
-          token = header.substring(7);
+          return JsonResponse.unauthorized(
+            _errorResponses[ErrorType.missingToken],
+          );
         }
 
         final payload = jwt.verify(token: token, type: JwtType.accessToken);
@@ -253,6 +248,24 @@ class DartAuth<
     };
   }
 
+  String? _extractToken(Request request, {required bool allowQueryToken}) {
+    final header = request.headers['authorization'];
+    if (header != null) {
+      return header.startsWith('Bearer ') ? header.substring(7) : null;
+    }
+    return allowQueryToken ? request.url.queryParameters['token'] : null;
+  }
+
+  String createEmailVerificationToken(TUser user) => jwt.createToken(
+    data: jwtDataFor(user, JwtType.emailVerificationToken),
+    duration: settings.emailVerificationTokenTTL,
+  );
+
+  String createPasswordResetToken(TUser user) => jwt.createToken(
+    data: jwtDataFor(user, JwtType.passwordResetToken),
+    duration: settings.passwordResetTokenTTL,
+  );
+
   Router get authRouter {
     final r = Router();
     r.post('/login', _login);
@@ -277,11 +290,25 @@ class DartAuth<
     return r;
   }
 
+  Future<Object?> _readJson(Request req) async {
+    final limit = settings.maxBodyBytes;
+    if ((req.contentLength ?? 0) > limit) {
+      return null;
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in req.read()) {
+      bytes.add(chunk);
+      if (bytes.length > limit) {
+        return null;
+      }
+    }
+    return jsonDecode(utf8.decode(bytes.takeBytes()));
+  }
+
   Future<TLogin?> parseLoginData(Request req) async {
     try {
-      final body = await req.readAsString();
-      final data = jsonDecode(body);
-      return fromLoginJson(data);
+      final data = await _readJson(req);
+      return data is Map<String, dynamic> ? fromLoginJson(data) : null;
     } catch (e) {
       return null;
     }
@@ -289,9 +316,8 @@ class DartAuth<
 
   Future<TRegister?> parseRegisterData(Request req) async {
     try {
-      final body = await req.readAsString();
-      final data = jsonDecode(body);
-      return fromRegisterJson(data);
+      final data = await _readJson(req);
+      return data is Map<String, dynamic> ? fromRegisterJson(data) : null;
     } catch (e) {
       return null;
     }
@@ -302,8 +328,7 @@ class DartAuth<
     List<String> fields,
   ) async {
     try {
-      final body = await req.readAsString();
-      final data = jsonDecode(body);
+      final data = await _readJson(req);
       if (data is! Map<String, dynamic>) {
         return null;
       }
@@ -347,15 +372,17 @@ class DartAuth<
     }
 
     final findResult = await userManager.findById(id: login.id);
-
-    if (findResult.error != null && findResult.user == null) {
-      return findResult.error!;
-    }
+    final error = findResult.error;
 
     final ok = await verifyPassword(
       password: login.password,
       hash: findResult.user?.passwordHash ?? await _dummyPasswordHashFuture,
     );
+
+    // Only server errors pass through, "not found" must look like a wrong password.
+    if (findResult.user == null && error != null && error.statusCode >= 500) {
+      return error;
+    }
 
     if (!ok ||
         findResult.user == null ||
@@ -367,7 +394,7 @@ class DartAuth<
 
     if (findResult.user!.tokenVersion == null) {
       return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.invalidTokenVersion],
+        _errorResponses[ErrorType.internalServerError],
       );
     }
 
@@ -379,7 +406,7 @@ class DartAuth<
             data: twoFactorJwtDataFromUser(findResult.user!),
             duration: ttl,
           ),
-          expiresAt: DateTime.now().add(ttl),
+          expiresAt: DateTime.now().toUtc().add(ttl),
         ).toJson(),
       );
     }
@@ -400,13 +427,14 @@ class DartAuth<
       duration: settings.refreshTokenTTL,
     );
 
+    final now = DateTime.now().toUtc();
     return JsonResponse.ok(
       LoginResponse<TUser>(
         token: token,
-        issuedAt: DateTime.now(),
-        expiresAt: DateTime.now().add(settings.accessTokenTTL),
+        issuedAt: now,
+        expiresAt: now.add(settings.accessTokenTTL),
         refreshToken: refreshToken,
-        refreshExpiresAt: DateTime.now().add(settings.refreshTokenTTL),
+        refreshExpiresAt: now.add(settings.refreshTokenTTL),
         user: user,
       ).toJson((user) => user.toJson()),
     );
@@ -712,11 +740,12 @@ class DartAuth<
       duration: settings.accessTokenTTL,
     );
 
+    final now = DateTime.now().toUtc();
     return JsonResponse.ok(
       RefreshResponse(
         token: newAccessToken,
-        issuedAt: DateTime.now(),
-        expiresAt: DateTime.now().add(settings.accessTokenTTL),
+        issuedAt: now,
+        expiresAt: now.add(settings.accessTokenTTL),
       ).toJson(),
     );
   }
@@ -757,25 +786,27 @@ class DartAuth<
     );
 
     if (jwtData == null) {
-      return Response.unauthorized(
-        settings.emailVerificationSettings.failureHtml,
-        headers: {'Content-Type': 'text/html'},
-      );
+      return _emailVerificationFailed();
     }
 
-    final ok = await userManager.onEmailVerified(id: jwtData.id);
+    final user = (await userManager.findById(id: jwtData.id)).user;
+    if (user == null || user.tokenVersion != jwtData.tokenVersion) {
+      return _emailVerificationFailed();
+    }
 
-    if (!ok) {
-      return Response.unauthorized(
-        settings.emailVerificationSettings.failureHtml,
-        headers: {'Content-Type': 'text/html'},
-      );
+    if (!await userManager.onEmailVerified(id: jwtData.id)) {
+      return _emailVerificationFailed();
     }
     return Response.ok(
       settings.emailVerificationSettings.successHtml,
       headers: {'Content-Type': 'text/html'},
     );
   }
+
+  Response _emailVerificationFailed() => Response.unauthorized(
+    settings.emailVerificationSettings.failureHtml,
+    headers: {'Content-Type': 'text/html'},
+  );
 
   Future<Response> _requestPasswordReset(Request req) async {
     if (!_passwordResetLimiter.allow(req)) {
@@ -789,13 +820,16 @@ class DartAuth<
       return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
     }
 
-    final result = await userManager.findById(id: fields['id']!);
+    final user = (await userManager.findById(id: fields['id']!)).user;
 
-    if (result.user == null) {
-      return JsonResponse.ok({'message': 'Password reset requested'});
+    if (user != null) {
+      // Not awaited, so the response time doesn't reveal whether the user exists.
+      unawaited(
+        Future(
+          () => userManager.sendPasswordResetMessage(user: user),
+        ).catchError((Object _) {}),
+      );
     }
-
-    await userManager.sendPasswordResetMessage(user: result.user!);
 
     return JsonResponse.ok({'message': 'Password reset requested'});
   }

@@ -5,7 +5,9 @@ part 'user_data.g.dart';
 @JsonSerializable()
 class UserData {
   final String id;
+  @JsonKey(includeToJson: false)
   final String? passwordHash;
+  @JsonKey(includeToJson: false)
   int? tokenVersion;
   bool? emailVerified;
   bool? twoFactorEnabled;
