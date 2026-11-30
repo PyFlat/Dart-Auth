@@ -9,9 +9,9 @@ part of 'user_data.dart';
 UserData _$UserDataFromJson(Map<String, dynamic> json) => UserData(
   id: json['id'] as String,
   passwordHash: json['passwordHash'] as String?,
-  tokenVersion: (json['tokenVersion'] as num?)?.toInt(),
-  emailVerified: json['emailVerified'] as bool?,
-  twoFactorEnabled: json['twoFactorEnabled'] as bool?,
+  tokenVersion: (json['tokenVersion'] as num?)?.toInt() ?? 0,
+  emailVerified: json['emailVerified'] as bool? ?? false,
+  twoFactorEnabled: json['twoFactorEnabled'] as bool? ?? false,
   totpSecret: json['totpSecret'] as String?,
 );
 

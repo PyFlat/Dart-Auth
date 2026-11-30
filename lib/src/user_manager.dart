@@ -1,56 +1,83 @@
 import 'package:shelf/shelf.dart';
 
+import 'auth_result.dart';
 import 'models/data/register_data.dart';
 import 'models/data/user_data.dart';
 
-typedef UserOrError<T> = ({T? user, Response? error});
-
 abstract class UserManager<
-  TUser extends UserData,
+  TUser extends AuthUser,
   TRegister extends RegisterData
 > {
-  Future<UserOrError<TUser>> findById({required String id});
+  Future<AuthResult<TUser>> findById({required String id});
 
-  Future<UserOrError<TUser>> createUser({required TRegister registerData});
+  Future<AuthResult<TUser>> findByLogin({required String login}) =>
+      findById(id: login);
 
-  Future<bool> onEmailVerified({required String id});
+  Future<AuthResult<TUser>> createUser({
+    required TRegister data,
+    required String passwordHash,
+  }) => _hookMissing('AuthSettings.enableRegistration');
 
-  Future<void> sendPasswordResetMessage({required TUser user});
+  Future<bool> onEmailVerified({required TUser user}) =>
+      _hookMissing('AuthSettings.enableEmailVerification');
 
-  Future<bool> onPasswordReset({
+  Future<void> sendPasswordResetMessage({required TUser user}) =>
+      _hookMissing('AuthSettings.enablePasswordReset');
+
+  Future<bool> onPasswordChanged({
     required TUser user,
-    required String newPasswordHash,
-    required int newTokenVersion,
-  });
+    required String passwordHash,
+    required int tokenVersion,
+  }) =>
+      _hookMissing('AuthSettings.enablePasswordReset and enablePasswordChange');
+
+  Future<Response?> validateRegistration({required TRegister data}) =>
+      validatePassword(password: data.password);
+
+  Future<Response?> validatePassword({required String password}) async => null;
+
+  Future<Response?> canLogin({
+    required TUser user,
+    required Request request,
+  }) async => null;
+
+  Future<void> onLoginSucceeded({
+    required TUser user,
+    required Request request,
+  }) async {}
+
+  Future<void> onLoginFailed({
+    required String login,
+    required Request request,
+  }) async {}
 
   Future<bool> onTwoFactorSetup({
     required TUser user,
     required String secret,
-  }) => _twoFactorHookMissing();
+  }) => _hookMissing('AuthSettings.enable2FA');
 
   Future<bool> onTwoFactorEnabled({
     required TUser user,
     required List<String> recoveryCodeHashes,
     required int totpCounter,
-  }) => _twoFactorHookMissing();
+  }) => _hookMissing('AuthSettings.enable2FA');
 
   Future<bool> onTwoFactorDisabled({required TUser user}) =>
-      _twoFactorHookMissing();
+      _hookMissing('AuthSettings.enable2FA');
 
   /// Must atomically store [counter] and return false unless it is greater
   /// than the last stored one, otherwise codes can be replayed.
   Future<bool> consumeTotpCounter({
     required TUser user,
     required int counter,
-  }) => _twoFactorHookMissing();
+  }) => _hookMissing('AuthSettings.enable2FA');
 
   /// Must atomically remove [codeHash] and return false if it was not stored.
   Future<bool> consumeRecoveryCode({
     required TUser user,
     required String codeHash,
-  }) => _twoFactorHookMissing();
+  }) => _hookMissing('AuthSettings.enable2FA');
 
-  Never _twoFactorHookMissing() => throw UnimplementedError(
-    'AuthSettings.enable2FA requires the two-factor hooks of UserManager.',
-  );
+  Never _hookMissing(String setting) =>
+      throw UnimplementedError('$setting requires this hook of UserManager.');
 }

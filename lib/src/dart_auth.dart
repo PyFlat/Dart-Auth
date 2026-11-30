@@ -6,11 +6,12 @@ import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 
+import 'auth_result.dart';
 import 'auth_settings.dart';
 import 'jwt_codec.dart';
+import 'models/data/jwt_data.dart';
 import 'models/data/login_data.dart';
 import 'models/data/register_data.dart';
-import 'models/data/jwt_data.dart';
 import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
 import 'models/responses/refresh_response.dart';
@@ -36,12 +37,16 @@ class ErrorResponses {
       ErrorType.invalidLoginCredentials: const {
         'error': 'Invalid username or password',
       },
+      ErrorType.forbidden: const {'error': 'Forbidden'},
       ErrorType.internalServerError: const {'error': 'Internal server error'},
       ErrorType.tooManyRegistrationAttempts: const {
         'error': 'Too many registration attempts. Please try again later.',
       },
       ErrorType.tooManyPasswordResetAttempts: const {
         'error': 'Too many password reset attempts. Please try again later.',
+      },
+      ErrorType.tooManyPasswordChangeAttempts: const {
+        'error': 'Too many password change attempts. Please try again later.',
       },
       ErrorType.tooManyLoginAttempts: const {
         'error': 'Too many login attempts. Please try again later.',
@@ -79,9 +84,11 @@ enum ErrorType {
   invalidTokenVersion,
   invalidBody,
   invalidLoginCredentials,
+  forbidden,
   internalServerError,
   tooManyRegistrationAttempts,
   tooManyPasswordResetAttempts,
+  tooManyPasswordChangeAttempts,
   tooManyLoginAttempts,
   emailNotVerified,
   invalidTwoFactorCode,
@@ -90,55 +97,77 @@ enum ErrorType {
   twoFactorNotEnabled,
 }
 
+extension AuthRequest on Request {
+  T authUser<T extends AuthUser>() => _authValue(DartAuth.userContextKey);
+
+  T authJwt<T extends JwtData>() => _authValue(DartAuth.jwtContextKey);
+
+  T? authUserOrNull<T extends AuthUser>() =>
+      context[DartAuth.userContextKey] as T?;
+
+  T _authValue<T>(String key) {
+    final value = context[key];
+    if (value is T) {
+      return value;
+    }
+    throw StateError('No authenticated request, add authMiddleware first.');
+  }
+}
+
 class DartAuth<
-  TUser extends UserData,
-  TLogin extends LoginData,
+  TUser extends AuthUser,
   TRegister extends RegisterData,
   TJwt extends JwtData
 > {
-  final int hashRounds;
   final UserManager<TUser, TRegister> userManager;
   final AuthSettings settings;
   final JwtCodec<TJwt> jwt;
-  late PasswordHasher _passwordHasher;
 
-  late Future<String> _dummyPasswordHashFuture;
-
-  late ErrorResponses _errorResponses;
-
-  late TLogin Function(Map<String, dynamic>) fromLoginJson;
-  late TRegister Function(Map<String, dynamic>) fromRegisterJson;
-
-  late TJwt Function(TUser user, JwtType type) jwtDataFor;
-  late TJwt Function(TUser user) jwtDataFromUser;
-  late TJwt Function(TUser user) refreshJwtDataFromUser;
-  late TJwt Function(TUser user) twoFactorJwtDataFromUser;
+  final ErrorResponses _errors;
+  final LoginData Function(Map<String, dynamic>) _fromLoginJson;
+  final TRegister Function(Map<String, dynamic>) _fromRegisterJson;
+  final TJwt Function(TUser user, JwtType type) _jwtDataFor;
+  final PasswordHasher _passwordHasher;
+  late final Future<String> _dummyPasswordHash;
 
   final RateLimiter _loginLimiter;
   final RateLimiter _registerLimiter;
   final RateLimiter _passwordResetLimiter;
+  final RateLimiter _passwordChangeLimiter;
   final RateLimiter _twoFactorLimiter;
 
-  static const jwtContextKey = 'jwt';
-  static const twoFactorUserContextKey = 'dart_auth.two_factor_user';
+  static const jwtContextKey = 'dart_auth.jwt';
+  static const userContextKey = 'dart_auth.user';
+
+  static const accountContextKey = 'dart_auth.account';
 
   DartAuth({
     required this.userManager,
     required this.settings,
     required this.jwt,
-    this.hashRounds = 12,
     ErrorResponses? errorResponses,
-    TLogin Function(Map<String, dynamic>)? fromLoginJson,
+    LoginData Function(Map<String, dynamic>)? fromLoginJson,
     TRegister Function(Map<String, dynamic>)? fromRegisterJson,
     TJwt Function(TUser user, JwtType type)? jwtDataFor,
-    TJwt Function(TUser user)? jwtDataFromUser,
-    TJwt Function(TUser user)? refreshJwtDataFromUser,
-    TJwt Function(TUser user)? twoFactorJwtDataFromUser,
     RateLimiter? loginLimiter,
     RateLimiter? registerLimiter,
     RateLimiter? passwordResetLimiter,
+    RateLimiter? passwordChangeLimiter,
     RateLimiter? twoFactorLimiter,
-  }) : _loginLimiter =
+  }) : _errors = errorResponses ?? ErrorResponses.defaults(),
+       _fromLoginJson = fromLoginJson ?? LoginData.fromJson,
+       _fromRegisterJson =
+           fromRegisterJson ??
+           ((json) => RegisterData.fromJson(json) as TRegister),
+       _jwtDataFor =
+           jwtDataFor ??
+           ((user, type) =>
+               JwtData(id: user.id, type: type, tokenVersion: user.tokenVersion)
+                   as TJwt),
+       _passwordHasher = PasswordHasher(
+         hashRounds: settings.passwordHashRounds,
+       ),
+       _loginLimiter =
            loginLimiter ??
            RateLimiter(
              minInterval: Duration(seconds: 1),
@@ -159,128 +188,133 @@ class DartAuth<
              maxPerWindow: 5,
              window: Duration(hours: 1),
            ),
+       _passwordChangeLimiter =
+           passwordChangeLimiter ?? _accountLimiter(maxPerWindow: 5),
        _twoFactorLimiter =
-           twoFactorLimiter ??
-           RateLimiter(
-             minInterval: Duration(seconds: 1),
-             maxPerWindow: 10,
-             window: Duration(minutes: 15),
-             getIpFromRequest: (req) =>
-                 req.context[twoFactorUserContextKey] as String?,
-           ) {
-    _errorResponses = errorResponses ?? ErrorResponses.defaults();
-    this.fromLoginJson =
-        fromLoginJson ?? (json) => LoginData.fromJson(json) as TLogin;
-    this.fromRegisterJson =
-        fromRegisterJson ?? (json) => RegisterData.fromJson(json) as TRegister;
-    this.jwtDataFor =
-        jwtDataFor ??
-        (user, type) =>
-            JwtData(id: user.id, type: type, tokenVersion: user.tokenVersion!)
-                as TJwt;
-    this.jwtDataFromUser =
-        jwtDataFromUser ?? (user) => this.jwtDataFor(user, JwtType.accessToken);
-    this.refreshJwtDataFromUser =
-        refreshJwtDataFromUser ??
-        (user) => this.jwtDataFor(user, JwtType.refreshToken);
-    this.twoFactorJwtDataFromUser =
-        twoFactorJwtDataFromUser ??
-        (user) => this.jwtDataFor(user, JwtType.twoFactorChallengeToken);
-    _passwordHasher = PasswordHasher(hashRounds: hashRounds);
-    _dummyPasswordHashFuture = _passwordHasher.hash(
+           twoFactorLimiter ?? _accountLimiter(maxPerWindow: 10) {
+    _dummyPasswordHash = _passwordHasher.hash(
       'dart_auth-timing-safety-dummy-password',
     );
   }
 
-  /// [allowQueryToken] also accepts the token as `?token=`, for browser
-  /// WebSockets and links. Only enable it where a header is impossible, URLs
-  /// end up in logs and browser history.
-  Middleware authMiddleware({
-    List<String> excludeEmailVerifiedPaths = const [],
+  static RateLimiter _accountLimiter({required int maxPerWindow}) =>
+      RateLimiter(
+        minInterval: Duration(seconds: 1),
+        maxPerWindow: maxPerWindow,
+        window: Duration(minutes: 15),
+        getIpFromRequest: (req) => req.context[accountContextKey] as String?,
+      );
+
+  Future<Authentication<TUser, TJwt>> authenticate(
+    Request request, {
     bool allowQueryToken = false,
+  }) async {
+    final header = request.headers['authorization'];
+    final String? token;
+    if (header != null) {
+      if (!header.startsWith('Bearer ')) {
+        return Rejected(_unauthorized(ErrorType.missingToken));
+      }
+      token = header.substring(7);
+    } else {
+      token = allowQueryToken ? request.url.queryParameters['token'] : null;
+    }
+
+    if (token == null) {
+      return const Anonymous();
+    }
+
+    final payload = jwt.verify(token: token, type: JwtType.accessToken);
+    if (payload == null) {
+      return Rejected(_unauthorized(ErrorType.invalidPayload));
+    }
+
+    return switch (await userManager.findById(id: payload.id)) {
+      AuthError(:final response) => Rejected(response),
+      AuthNotFound() => Rejected(_unauthorized(ErrorType.invalidUser)),
+      AuthOk(:final user) when user.tokenVersion != payload.tokenVersion =>
+        Rejected(_unauthorized(ErrorType.invalidTokenVersion)),
+      AuthOk(:final user) => Authenticated(user, payload),
+    };
+  }
+
+  /// Only enable [allowQueryToken] where a header is impossible, URLs end up
+  /// in logs and browser history. In [allowUnverifiedEmail], `request.url.path`
+  /// is relative to the mount point and has no leading slash.
+  Middleware authMiddleware({
+    bool allowQueryToken = false,
+    bool optional = false,
+    bool Function(Request request)? allowUnverifiedEmail,
   }) {
     return (Handler innerHandler) {
       return (Request request) async {
-        final token = _extractToken(request, allowQueryToken: allowQueryToken);
-        if (token == null) {
-          return JsonResponse.unauthorized(
-            _errorResponses[ErrorType.missingToken],
-          );
+        switch (await authenticate(request, allowQueryToken: allowQueryToken)) {
+          case Rejected(:final response):
+            return response;
+          case Anonymous():
+            return optional
+                ? innerHandler(request)
+                : _unauthorized(ErrorType.missingToken);
+          case Authenticated(:final user, :final jwt):
+            if (settings.enableEmailVerification &&
+                !user.emailVerified &&
+                !(allowUnverifiedEmail?.call(request) ?? false)) {
+              return JsonResponse.forbidden(
+                _errors[ErrorType.emailNotVerified],
+              );
+            }
+            return innerHandler(
+              request.change(
+                context: {jwtContextKey: jwt, userContextKey: user},
+              ),
+            );
         }
-
-        final payload = jwt.verify(token: token, type: JwtType.accessToken);
-        if (payload == null) {
-          return JsonResponse.unauthorized(
-            _errorResponses[ErrorType.invalidPayload],
-          );
-        }
-
-        final findResult = await userManager.findById(id: payload.id);
-
-        if (findResult.error != null) {
-          return findResult.error!;
-        }
-
-        if (findResult.user == null) {
-          return JsonResponse.unauthorized(
-            _errorResponses[ErrorType.invalidUser],
-          );
-        }
-
-        if (findResult.user!.tokenVersion != payload.tokenVersion) {
-          return JsonResponse.unauthorized(
-            _errorResponses[ErrorType.invalidTokenVersion],
-          );
-        }
-
-        if (settings.enableEmailVerification &&
-            findResult.user!.emailVerified != true &&
-            !excludeEmailVerifiedPaths.contains(request.url.path)) {
-          return JsonResponse.forbidden(
-            _errorResponses[ErrorType.emailNotVerified],
-          );
-        }
-
-        return await innerHandler(
-          request.change(context: {jwtContextKey: payload}),
-        );
       };
     };
   }
 
-  String? _extractToken(Request request, {required bool allowQueryToken}) {
-    final header = request.headers['authorization'];
-    if (header != null) {
-      return header.startsWith('Bearer ') ? header.substring(7) : null;
-    }
-    return allowQueryToken ? request.url.queryParameters['token'] : null;
+  Middleware authorize(
+    FutureOr<bool> Function(TUser user, Request request) check,
+  ) {
+    return (Handler innerHandler) {
+      return (Request request) async {
+        final user = request.context[userContextKey];
+        if (user is! TUser) {
+          return _unauthorized(ErrorType.missingToken);
+        }
+        if (!await check(user, request)) {
+          return JsonResponse.forbidden(_errors[ErrorType.forbidden]);
+        }
+        return innerHandler(request);
+      };
+    };
   }
 
-  String createEmailVerificationToken(TUser user) => jwt.createToken(
-    data: jwtDataFor(user, JwtType.emailVerificationToken),
-    duration: settings.emailVerificationTokenTTL,
-  );
-
-  String createPasswordResetToken(TUser user) => jwt.createToken(
-    data: jwtDataFor(user, JwtType.passwordResetToken),
-    duration: settings.passwordResetTokenTTL,
-  );
-
   Router get authRouter {
-    final r = Router();
-    r.post('/login', _login);
-    r.post('/register', _register);
-    r.post('/refresh', _refresh);
+    final r = Router()
+      ..post('/login', _login)
+      ..post('/refresh', _refresh);
+
+    if (settings.enableRegistration) {
+      r.post('/register', _register);
+    }
 
     if (settings.enableEmailVerification) {
       r.get('/verify-email', _verifyEmail);
     }
 
-    r.post('/request-password-reset', _requestPasswordReset);
-    r.post('/reset-password', _resetPassword);
+    if (settings.enablePasswordReset) {
+      r.post('/request-password-reset', _requestPasswordReset);
+      r.post('/reset-password', _resetPassword);
+    }
+
+    final protected = authMiddleware(allowUnverifiedEmail: (_) => true);
+
+    if (settings.enablePasswordChange) {
+      r.post('/change-password', protected(_changePassword));
+    }
 
     if (settings.enable2FA) {
-      final protected = authMiddleware();
       r.post('/2fa/verify', _verifyTwoFactor);
       r.post('/2fa/setup', protected(_setupTwoFactor));
       r.post('/2fa/enable', protected(_enableTwoFactor));
@@ -289,6 +323,62 @@ class DartAuth<
 
     return r;
   }
+
+  String createToken(TUser user, JwtType type, {Duration? ttl}) =>
+      jwt.createToken(
+        data: _jwtDataFor(user, type),
+        duration: ttl ?? _ttlOf(type),
+      );
+
+  String createEmailVerificationToken(TUser user) =>
+      createToken(user, JwtType.emailVerificationToken);
+
+  String createPasswordResetToken(TUser user) =>
+      createToken(user, JwtType.passwordResetToken);
+
+  LoginResponse<TUser> issueTokens(TUser user) {
+    final now = DateTime.now().toUtc();
+    return LoginResponse<TUser>(
+      token: createToken(user, JwtType.accessToken),
+      issuedAt: now,
+      expiresAt: now.add(settings.accessTokenTTL),
+      refreshToken: createToken(user, JwtType.refreshToken),
+      refreshExpiresAt: now.add(settings.refreshTokenTTL),
+      user: user,
+    );
+  }
+
+  Future<bool> verifyPassword({
+    required String password,
+    required String hash,
+  }) {
+    return _passwordHasher.verify(password, hash);
+  }
+
+  Future<String> hashPassword(String password) {
+    return _passwordHasher.hash(password);
+  }
+
+  Duration _ttlOf(JwtType type) => switch (type) {
+    JwtType.accessToken => settings.accessTokenTTL,
+    JwtType.refreshToken => settings.refreshTokenTTL,
+    JwtType.emailVerificationToken => settings.emailVerificationTokenTTL,
+    JwtType.passwordResetToken => settings.passwordResetTokenTTL,
+    JwtType.twoFactorChallengeToken =>
+      settings.twoFactorSettings.challengeTokenTTL,
+  };
+
+  Response _unauthorized(ErrorType type) =>
+      JsonResponse.unauthorized(_errors[type]);
+
+  Response _invalidBody() =>
+      JsonResponse.badRequest(_errors[ErrorType.invalidBody]);
+
+  Response _internalError() =>
+      JsonResponse.internalServerError(_errors[ErrorType.internalServerError]);
+
+  Response _tokensResponse(TUser user) =>
+      JsonResponse.ok(issueTokens(user).toJson((user) => user.toJson()));
 
   Future<Object?> _readJson(Request req) async {
     final limit = settings.maxBodyBytes;
@@ -305,19 +395,13 @@ class DartAuth<
     return jsonDecode(utf8.decode(bytes.takeBytes()));
   }
 
-  Future<TLogin?> parseLoginData(Request req) async {
+  Future<T?> _parseBody<T>(
+    Request req,
+    T Function(Map<String, dynamic>) fromJson,
+  ) async {
     try {
       final data = await _readJson(req);
-      return data is Map<String, dynamic> ? fromLoginJson(data) : null;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  Future<TRegister?> parseRegisterData(Request req) async {
-    try {
-      final data = await _readJson(req);
-      return data is Map<String, dynamic> ? fromRegisterJson(data) : null;
+      return data is Map<String, dynamic> ? fromJson(data) : null;
     } catch (e) {
       return null;
     }
@@ -326,131 +410,271 @@ class DartAuth<
   Future<Map<String, String>?> _parseStringFields(
     Request req,
     List<String> fields,
-  ) async {
-    try {
-      final data = await _readJson(req);
-      if (data is! Map<String, dynamic>) {
-        return null;
+  ) => _parseBody(req, (data) {
+    final result = <String, String>{};
+    for (final field in fields) {
+      final value = data[field];
+      if (value is! String) {
+        throw FormatException('Missing field $field');
       }
-
-      final result = <String, String>{};
-      for (final field in fields) {
-        final value = data[field];
-        if (value is! String) {
-          return null;
-        }
-        result[field] = value;
-      }
-      return result;
-    } catch (e) {
-      return null;
+      result[field] = value;
     }
+    return result;
+  });
+
+  Future<({TUser? user, Response? error})> _userOfToken(
+    String token,
+    JwtType type,
+  ) async {
+    final payload = jwt.verify(token: token, type: type);
+    if (payload == null) {
+      return (user: null, error: _unauthorized(ErrorType.invalidPayload));
+    }
+    return switch (await userManager.findById(id: payload.id)) {
+      AuthError(:final response) => (user: null, error: response),
+      AuthNotFound() => (
+        user: null,
+        error: _unauthorized(ErrorType.invalidUser),
+      ),
+      AuthOk(:final user) when user.tokenVersion != payload.tokenVersion => (
+        user: null,
+        error: _unauthorized(ErrorType.invalidTokenVersion),
+      ),
+      AuthOk(:final user) => (user: user, error: null),
+    };
   }
 
-  Future<bool> verifyPassword({
-    required String password,
-    required String hash,
-  }) {
-    return _passwordHasher.verify(password, hash);
+  bool _allowForAccount(RateLimiter limiter, Request req, String userId) {
+    return limiter.allow(req.change(context: {accountContextKey: userId}));
   }
 
-  Future<String> hashPassword(String password) {
-    return _passwordHasher.hash(password);
+  Future<bool> _isPasswordCorrect(TUser user, String password) async {
+    final hash = user.passwordHash;
+    return hash != null && await verifyPassword(password: password, hash: hash);
   }
 
   Future<Response> _login(Request req) async {
     if (!_loginLimiter.allow(req)) {
       return JsonResponse.tooManyRequests(
-        _errorResponses[ErrorType.tooManyLoginAttempts],
+        _errors[ErrorType.tooManyLoginAttempts],
       );
     }
 
-    final login = await parseLoginData(req);
-
+    final login = await _parseBody(req, _fromLoginJson);
     if (login == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+      return _invalidBody();
     }
 
-    final findResult = await userManager.findById(id: login.id);
-    final error = findResult.error;
+    final result = await userManager.findByLogin(login: login.id);
+    final user = result.userOrNull;
 
     final ok = await verifyPassword(
       password: login.password,
-      hash: findResult.user?.passwordHash ?? await _dummyPasswordHashFuture,
+      hash: user?.passwordHash ?? await _dummyPasswordHash,
     );
 
-    // Only server errors pass through, "not found" must look like a wrong password.
-    if (findResult.user == null && error != null && error.statusCode >= 500) {
-      return error;
+    if (result case AuthError(:final response)) {
+      return response;
     }
 
-    if (!ok ||
-        findResult.user == null ||
-        findResult.user!.passwordHash == null) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidLoginCredentials],
-      );
+    if (!ok || user == null || user.passwordHash == null) {
+      await userManager.onLoginFailed(login: login.id, request: req);
+      return JsonResponse.forbidden(_errors[ErrorType.invalidLoginCredentials]);
     }
 
-    if (findResult.user!.tokenVersion == null) {
-      return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.internalServerError],
-      );
+    final refused = await userManager.canLogin(user: user, request: req);
+    if (refused != null) {
+      return refused;
     }
 
-    if (settings.enable2FA && findResult.user!.twoFactorEnabled == true) {
+    if (settings.enable2FA && user.twoFactorEnabled) {
       final ttl = settings.twoFactorSettings.challengeTokenTTL;
       return JsonResponse.ok(
         TwoFactorChallengeResponse(
-          challengeToken: jwt.createToken(
-            data: twoFactorJwtDataFromUser(findResult.user!),
-            duration: ttl,
-          ),
+          challengeToken: createToken(user, JwtType.twoFactorChallengeToken),
           expiresAt: DateTime.now().toUtc().add(ttl),
         ).toJson(),
       );
     }
 
-    return _issueTokens(findResult.user!);
+    await userManager.onLoginSucceeded(user: user, request: req);
+    return _tokensResponse(user);
   }
 
-  Response _issueTokens(TUser user) {
-    final jwtData = jwtDataFromUser(user);
-    final refreshData = refreshJwtDataFromUser(user);
+  Future<Response> _refresh(Request req) async {
+    final fields = await _parseStringFields(req, ['refreshToken']);
+    if (fields == null) {
+      return _invalidBody();
+    }
 
-    final token = jwt.createToken(
-      data: jwtData,
-      duration: settings.accessTokenTTL,
+    final (:user, :error) = await _userOfToken(
+      fields['refreshToken']!,
+      JwtType.refreshToken,
     );
-    final refreshToken = jwt.createToken(
-      data: refreshData,
-      duration: settings.refreshTokenTTL,
-    );
+    if (user == null) {
+      return error!;
+    }
 
     final now = DateTime.now().toUtc();
     return JsonResponse.ok(
-      LoginResponse<TUser>(
-        token: token,
+      RefreshResponse(
+        token: createToken(user, JwtType.accessToken),
         issuedAt: now,
         expiresAt: now.add(settings.accessTokenTTL),
-        refreshToken: refreshToken,
-        refreshExpiresAt: now.add(settings.refreshTokenTTL),
-        user: user,
-      ).toJson((user) => user.toJson()),
+      ).toJson(),
     );
   }
 
-  bool _allowTwoFactorAttempt(Request req, String userId) {
-    return _twoFactorLimiter.allow(
-      req.change(context: {twoFactorUserContextKey: userId}),
+  Future<Response> _register(Request req) async {
+    if (!_registerLimiter.allow(req)) {
+      return JsonResponse.tooManyRequests(
+        _errors[ErrorType.tooManyRegistrationAttempts],
+      );
+    }
+
+    final data = await _parseBody(req, _fromRegisterJson);
+    if (data == null) {
+      return _invalidBody();
+    }
+
+    final invalid = await userManager.validateRegistration(data: data);
+    if (invalid != null) {
+      return invalid;
+    }
+
+    final created = await userManager.createUser(
+      data: data,
+      passwordHash: await hashPassword(data.password),
+    );
+
+    return switch (created) {
+      AuthOk(:final user) => JsonResponse.ok(user.toJson()),
+      AuthError(:final response) => response,
+      AuthNotFound() => _internalError(),
+    };
+  }
+
+  Future<Response> _verifyEmail(Request req) async {
+    final token = req.url.queryParameters['token'];
+    if (token == null) {
+      return JsonResponse.badRequest(_errors[ErrorType.missingToken]);
+    }
+
+    final (:user, error: _) = await _userOfToken(
+      token,
+      JwtType.emailVerificationToken,
+    );
+
+    if (user == null || !await userManager.onEmailVerified(user: user)) {
+      return Response.unauthorized(
+        settings.emailVerificationSettings.failureHtml,
+        headers: {'Content-Type': 'text/html'},
+      );
+    }
+    return Response.ok(
+      settings.emailVerificationSettings.successHtml,
+      headers: {'Content-Type': 'text/html'},
     );
   }
 
-  Response _tooManyTwoFactorAttempts() {
-    return JsonResponse.tooManyRequests(
-      _errorResponses[ErrorType.tooManyTwoFactorAttempts],
-    );
+  Future<Response> _requestPasswordReset(Request req) async {
+    if (!_passwordResetLimiter.allow(req)) {
+      return JsonResponse.tooManyRequests(
+        _errors[ErrorType.tooManyPasswordResetAttempts],
+      );
+    }
+
+    final fields = await _parseStringFields(req, ['id']);
+    if (fields == null) {
+      return _invalidBody();
+    }
+
+    final user = (await userManager.findByLogin(
+      login: fields['id']!,
+    )).userOrNull;
+
+    if (user != null) {
+      // Not awaited, so the response time doesn't reveal whether the user exists.
+      unawaited(
+        Future(
+          () => userManager.sendPasswordResetMessage(user: user),
+        ).catchError((Object _) {}),
+      );
+    }
+
+    return JsonResponse.ok({'message': 'Password reset requested'});
   }
+
+  Future<Response> _resetPassword(Request req) async {
+    final fields = await _parseStringFields(req, ['token', 'password']);
+    if (fields == null) {
+      return _invalidBody();
+    }
+
+    final (:user, :error) = await _userOfToken(
+      fields['token']!,
+      JwtType.passwordResetToken,
+    );
+    if (user == null) {
+      return error!;
+    }
+
+    final saved = await _savePassword(user, fields['password']!);
+    if (saved != null) {
+      return saved;
+    }
+    return JsonResponse.ok({'message': 'Password reset successful'});
+  }
+
+  Future<Response> _changePassword(Request req) async {
+    final fields = await _parseStringFields(req, [
+      'currentPassword',
+      'newPassword',
+    ]);
+    if (fields == null) {
+      return _invalidBody();
+    }
+
+    final user = req.authUser<TUser>();
+
+    if (!_allowForAccount(_passwordChangeLimiter, req, user.id)) {
+      return JsonResponse.tooManyRequests(
+        _errors[ErrorType.tooManyPasswordChangeAttempts],
+      );
+    }
+
+    if (!await _isPasswordCorrect(user, fields['currentPassword']!)) {
+      return JsonResponse.forbidden(_errors[ErrorType.invalidLoginCredentials]);
+    }
+
+    final saved = await _savePassword(user, fields['newPassword']!);
+    if (saved != null) {
+      return saved;
+    }
+
+    return switch (await userManager.findById(id: user.id)) {
+      AuthOk(:final user) => _tokensResponse(user),
+      AuthError(:final response) => response,
+      AuthNotFound() => _unauthorized(ErrorType.invalidUser),
+    };
+  }
+
+  Future<Response?> _savePassword(TUser user, String password) async {
+    final invalid = await userManager.validatePassword(password: password);
+    if (invalid != null) {
+      return invalid;
+    }
+
+    final ok = await userManager.onPasswordChanged(
+      user: user,
+      passwordHash: await hashPassword(password),
+      tokenVersion: user.tokenVersion + 1,
+    );
+    return ok ? null : _internalError();
+  }
+
+  Response _tooManyTwoFactorAttempts() =>
+      JsonResponse.tooManyRequests(_errors[ErrorType.tooManyTwoFactorAttempts]);
 
   int? _matchTotp(TUser user, String code) {
     final secret = user.totpSecret;
@@ -481,112 +705,69 @@ class DartAuth<
     return userManager.consumeTotpCounter(user: user, counter: counter);
   }
 
-  Future<UserOrError<TUser>> _authenticatedUser(Request req) async {
-    final payload = req.context[jwtContextKey] as TJwt;
-    final result = await userManager.findById(id: payload.id);
-
-    if (result.error != null || result.user != null) {
-      return result;
-    }
-    return (
-      user: null,
-      error: JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]),
-    );
-  }
-
-  Future<bool> _isPasswordCorrect(TUser user, String password) async {
-    final hash = user.passwordHash;
-    return hash != null && await verifyPassword(password: password, hash: hash);
-  }
-
   Future<Response> _verifyTwoFactor(Request req) async {
     final fields = await _parseStringFields(req, ['challengeToken', 'code']);
     if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+      return _invalidBody();
     }
 
-    final jwtData = jwt.verify(
+    final challenge = jwt.verify(
       token: fields['challengeToken']!,
       type: JwtType.twoFactorChallengeToken,
     );
-
-    if (jwtData == null) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidPayload],
-      );
+    if (challenge == null) {
+      return _unauthorized(ErrorType.invalidPayload);
     }
 
-    if (!_allowTwoFactorAttempt(req, jwtData.id)) {
+    if (!_allowForAccount(_twoFactorLimiter, req, challenge.id)) {
       return _tooManyTwoFactorAttempts();
     }
 
-    final result = await userManager.findById(id: jwtData.id);
-
-    if (result.error != null) {
-      return result.error!;
+    final (:user, :error) = await _userOfToken(
+      fields['challengeToken']!,
+      JwtType.twoFactorChallengeToken,
+    );
+    if (user == null) {
+      return error!;
     }
 
-    if (result.user == null) {
-      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
-    }
-
-    final user = result.user!;
-
-    if (user.tokenVersion != jwtData.tokenVersion) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidTokenVersion],
-      );
-    }
-
-    if (user.twoFactorEnabled != true) {
-      return JsonResponse.conflict(
-        _errorResponses[ErrorType.twoFactorNotEnabled],
-      );
+    if (!user.twoFactorEnabled) {
+      return JsonResponse.conflict(_errors[ErrorType.twoFactorNotEnabled]);
     }
 
     if (!await _verifySecondFactor(user, fields['code']!)) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidTwoFactorCode],
-      );
+      await userManager.onLoginFailed(login: user.id, request: req);
+      return JsonResponse.forbidden(_errors[ErrorType.invalidTwoFactorCode]);
     }
 
-    return _issueTokens(user);
+    await userManager.onLoginSucceeded(user: user, request: req);
+    return _tokensResponse(user);
   }
 
   Future<Response> _setupTwoFactor(Request req) async {
     final fields = await _parseStringFields(req, ['password']);
     if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+      return _invalidBody();
     }
 
-    final result = await _authenticatedUser(req);
-    if (result.error != null) {
-      return result.error!;
-    }
-    final user = result.user!;
+    final user = req.authUser<TUser>();
 
-    if (!_allowTwoFactorAttempt(req, user.id)) {
+    if (!_allowForAccount(_twoFactorLimiter, req, user.id)) {
       return _tooManyTwoFactorAttempts();
     }
 
-    if (user.twoFactorEnabled == true) {
-      return JsonResponse.conflict(
-        _errorResponses[ErrorType.twoFactorAlreadyEnabled],
-      );
+    if (user.twoFactorEnabled) {
+      return JsonResponse.conflict(_errors[ErrorType.twoFactorAlreadyEnabled]);
     }
 
     if (!await _isPasswordCorrect(user, fields['password']!)) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidLoginCredentials],
-      );
+      return JsonResponse.forbidden(_errors[ErrorType.invalidLoginCredentials]);
     }
 
     final secret = Totp.generateSecret();
 
     if (!await userManager.onTwoFactorSetup(user: user, secret: secret)) {
-      return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.internalServerError],
-      );
+      return _internalError();
     }
 
     return JsonResponse.ok(
@@ -604,36 +785,26 @@ class DartAuth<
   Future<Response> _enableTwoFactor(Request req) async {
     final fields = await _parseStringFields(req, ['code']);
     if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+      return _invalidBody();
     }
 
-    final result = await _authenticatedUser(req);
-    if (result.error != null) {
-      return result.error!;
-    }
-    final user = result.user!;
+    final user = req.authUser<TUser>();
 
-    if (!_allowTwoFactorAttempt(req, user.id)) {
+    if (!_allowForAccount(_twoFactorLimiter, req, user.id)) {
       return _tooManyTwoFactorAttempts();
     }
 
-    if (user.twoFactorEnabled == true) {
-      return JsonResponse.conflict(
-        _errorResponses[ErrorType.twoFactorAlreadyEnabled],
-      );
+    if (user.twoFactorEnabled) {
+      return JsonResponse.conflict(_errors[ErrorType.twoFactorAlreadyEnabled]);
     }
 
     if (user.totpSecret == null) {
-      return JsonResponse.conflict(
-        _errorResponses[ErrorType.twoFactorNotEnabled],
-      );
+      return JsonResponse.conflict(_errors[ErrorType.twoFactorNotEnabled]);
     }
 
     final counter = _matchTotp(user, Totp.normalizeCode(fields['code']!));
     if (counter == null) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidTwoFactorCode],
-      );
+      return JsonResponse.forbidden(_errors[ErrorType.invalidTwoFactorCode]);
     }
 
     final recoveryCodes = List.generate(
@@ -648,9 +819,7 @@ class DartAuth<
     );
 
     if (!ok) {
-      return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.internalServerError],
-      );
+      return _internalError();
     }
 
     return JsonResponse.ok(
@@ -661,224 +830,31 @@ class DartAuth<
   Future<Response> _disableTwoFactor(Request req) async {
     final fields = await _parseStringFields(req, ['password', 'code']);
     if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
+      return _invalidBody();
     }
 
-    final result = await _authenticatedUser(req);
-    if (result.error != null) {
-      return result.error!;
-    }
-    final user = result.user!;
+    final user = req.authUser<TUser>();
 
-    if (!_allowTwoFactorAttempt(req, user.id)) {
+    if (!_allowForAccount(_twoFactorLimiter, req, user.id)) {
       return _tooManyTwoFactorAttempts();
     }
 
-    if (user.twoFactorEnabled != true) {
-      return JsonResponse.conflict(
-        _errorResponses[ErrorType.twoFactorNotEnabled],
-      );
+    if (!user.twoFactorEnabled) {
+      return JsonResponse.conflict(_errors[ErrorType.twoFactorNotEnabled]);
     }
 
     if (!await _isPasswordCorrect(user, fields['password']!)) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidLoginCredentials],
-      );
+      return JsonResponse.forbidden(_errors[ErrorType.invalidLoginCredentials]);
     }
 
     if (!await _verifySecondFactor(user, fields['code']!)) {
-      return JsonResponse.forbidden(
-        _errorResponses[ErrorType.invalidTwoFactorCode],
-      );
+      return JsonResponse.forbidden(_errors[ErrorType.invalidTwoFactorCode]);
     }
 
     if (!await userManager.onTwoFactorDisabled(user: user)) {
-      return JsonResponse.internalServerError(
-        _errorResponses[ErrorType.internalServerError],
-      );
+      return _internalError();
     }
 
     return JsonResponse.ok({'message': 'Two-factor authentication disabled'});
-  }
-
-  Future<Response> _refresh(Request req) async {
-    final fields = await _parseStringFields(req, ['refreshToken']);
-    if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
-    }
-
-    final jwtData = jwt.verify(
-      token: fields['refreshToken']!,
-      type: JwtType.refreshToken,
-    );
-
-    if (jwtData == null) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidPayload],
-      );
-    }
-
-    final findResult = await userManager.findById(id: jwtData.id);
-
-    if (findResult.error != null && findResult.user == null) {
-      return findResult.error!;
-    }
-
-    if (findResult.user == null) {
-      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
-    }
-
-    if (findResult.user!.tokenVersion != jwtData.tokenVersion) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidTokenVersion],
-      );
-    }
-
-    final newAccessData = jwtDataFromUser(findResult.user!);
-    final newAccessToken = jwt.createToken(
-      data: newAccessData,
-      duration: settings.accessTokenTTL,
-    );
-
-    final now = DateTime.now().toUtc();
-    return JsonResponse.ok(
-      RefreshResponse(
-        token: newAccessToken,
-        issuedAt: now,
-        expiresAt: now.add(settings.accessTokenTTL),
-      ).toJson(),
-    );
-  }
-
-  Future<Response> _register(Request req) async {
-    if (!_registerLimiter.allow(req)) {
-      return JsonResponse.tooManyRequests(
-        _errorResponses[ErrorType.tooManyRegistrationAttempts],
-      );
-    }
-
-    final register = await parseRegisterData(req);
-    if (register == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
-    }
-
-    final hash = await _passwordHasher.hash(register.password);
-    register.passwordHash = hash;
-
-    final user = await userManager.createUser(registerData: register);
-
-    if (user.error != null) {
-      return user.error!;
-    }
-
-    return JsonResponse.ok(user.user!.toJson());
-  }
-
-  Future<Response> _verifyEmail(Request req) async {
-    final token = req.url.queryParameters['token'];
-    if (token == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.missingToken]);
-    }
-
-    final jwtData = jwt.verify(
-      token: token,
-      type: JwtType.emailVerificationToken,
-    );
-
-    if (jwtData == null) {
-      return _emailVerificationFailed();
-    }
-
-    final user = (await userManager.findById(id: jwtData.id)).user;
-    if (user == null || user.tokenVersion != jwtData.tokenVersion) {
-      return _emailVerificationFailed();
-    }
-
-    if (!await userManager.onEmailVerified(id: jwtData.id)) {
-      return _emailVerificationFailed();
-    }
-    return Response.ok(
-      settings.emailVerificationSettings.successHtml,
-      headers: {'Content-Type': 'text/html'},
-    );
-  }
-
-  Response _emailVerificationFailed() => Response.unauthorized(
-    settings.emailVerificationSettings.failureHtml,
-    headers: {'Content-Type': 'text/html'},
-  );
-
-  Future<Response> _requestPasswordReset(Request req) async {
-    if (!_passwordResetLimiter.allow(req)) {
-      return JsonResponse.tooManyRequests(
-        _errorResponses[ErrorType.tooManyPasswordResetAttempts],
-      );
-    }
-
-    final fields = await _parseStringFields(req, ['id']);
-    if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
-    }
-
-    final user = (await userManager.findById(id: fields['id']!)).user;
-
-    if (user != null) {
-      // Not awaited, so the response time doesn't reveal whether the user exists.
-      unawaited(
-        Future(
-          () => userManager.sendPasswordResetMessage(user: user),
-        ).catchError((Object _) {}),
-      );
-    }
-
-    return JsonResponse.ok({'message': 'Password reset requested'});
-  }
-
-  Future<Response> _resetPassword(Request req) async {
-    final fields = await _parseStringFields(req, ['token', 'password']);
-    if (fields == null) {
-      return JsonResponse.badRequest(_errorResponses[ErrorType.invalidBody]);
-    }
-
-    final token = fields['token']!;
-    final newPassword = fields['password']!;
-
-    final jwtData = jwt.verify(token: token, type: JwtType.passwordResetToken);
-
-    if (jwtData == null) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidPayload],
-      );
-    }
-
-    final result = await userManager.findById(id: jwtData.id);
-
-    if (result.error != null) {
-      return result.error!;
-    }
-
-    if (result.user == null) {
-      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
-    }
-
-    if (jwtData.tokenVersion != result.user!.tokenVersion) {
-      return JsonResponse.unauthorized(
-        _errorResponses[ErrorType.invalidTokenVersion],
-      );
-    }
-
-    final hash = await _passwordHasher.hash(newPassword);
-
-    final ok = await userManager.onPasswordReset(
-      user: result.user!,
-      newPasswordHash: hash,
-      newTokenVersion: (result.user!.tokenVersion ?? 0) + 1,
-    );
-
-    if (!ok) {
-      return JsonResponse.unauthorized(_errorResponses[ErrorType.invalidUser]);
-    }
-
-    return JsonResponse.ok({'message': 'Password reset successful'});
   }
 }

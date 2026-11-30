@@ -11,10 +11,10 @@
 
 You bring the user storage, dart_auth brings the routes, the tokens and the security details.
 
-- 🔑 Login, registration, refresh tokens, password reset and email verification
-- 🛡️ Middleware for protected routes, with `Bearer` header, `?token=` only where you allow it
+- 🔑 Login, registration, refresh tokens, password reset, password change and email verification
+- 🛡️ Middleware for protected routes and role checks, with the user ready in every handler
 - 📱 Optional two-factor authentication that works with any authenticator app
-- 🚦 Rate limiting, bcrypt in an isolate and timing-safe logins out of the box
+- 🚦 Rate limiting, bcrypt in an isolate and logins that don't reveal which accounts exist
 - 🔁 Token versions: raise one number and the user is signed out everywhere
 
 ## Quick start
@@ -27,57 +27,59 @@ dependencies:
       ref: main
 ```
 
-Tell dart_auth how to read and write your users:
+Tell dart_auth how to find your users. `findById` is the only required hook:
 
 ```dart
 class MyUsers extends UserManager<UserData, RegisterData> {
   @override
-  Future<UserOrError<UserData>> findById({required String id}) async =>
-      (user: await db.findUser(id), error: null);
+  Future<AuthResult<UserData>> findById({required String id}) async {
+    final user = await db.findUser(id);
+    return user == null ? AuthResult.notFound() : AuthResult.ok(user);
+  }
 
   @override
-  Future<UserOrError<UserData>> createUser({required RegisterData registerData}) async =>
-      (user: await db.insertUser(registerData.id, registerData.passwordHash!), error: null);
+  Future<AuthResult<UserData>> createUser({
+    required RegisterData data,
+    required String passwordHash,
+  }) async => AuthResult.ok(await db.insertUser(data.id, passwordHash));
 
   @override
-  Future<bool> onEmailVerified({required String id}) => db.markEmailVerified(id);
+  Future<void> sendPasswordResetMessage({required UserData user}) =>
+      mailer.sendResetLink(user, auth.createPasswordResetToken(user));
 
   @override
-  Future<void> sendPasswordResetMessage({required UserData user}) => mailer.sendResetLink(user);
-
-  @override
-  Future<bool> onPasswordReset({
+  Future<bool> onPasswordChanged({
     required UserData user,
-    required String newPasswordHash,
-    required int newTokenVersion,
-  }) => db.updatePassword(user.id, newPasswordHash, newTokenVersion);
+    required String passwordHash,
+    required int tokenVersion,
+  }) => db.updatePassword(user.id, passwordHash, tokenVersion);
 }
 ```
 
 Then mount the routes and protect the rest of your API:
 
 ```dart
-final auth = DartAuth(
+final auth = DartAuth<UserData, RegisterData, JwtData>(
   userManager: MyUsers(),
   settings: const AuthSettings(),
   jwt: JwtCodec(secret: Platform.environment['JWT_SECRET']!, issuer: 'my-app'),
 );
 
-final public = Router()..mount('/auth/', auth.authRouter.call);
-final protected = const Pipeline().addMiddleware(auth.authMiddleware()).addHandler(api.call);
+final api = Router()..get('/me', (Request req) => JsonResponse.ok(req.authUser<UserData>().toJson()));
 
-await serve(Cascade().add(public.call).add(protected).handler, 'localhost', 8080);
+final app = Router()
+  ..mount('/auth/', auth.authRouter.call)
+  ..mount('/api/', const Pipeline().addMiddleware(auth.authMiddleware()).addHandler(api.call));
+
+await serve(app.call, 'localhost', 8080);
 ```
 
-Inside protected handlers, `request.context[DartAuth.jwtContextKey]` holds the token data with the user id.
-
-The JWT secret must be at least 32 bytes long, otherwise `JwtCodec` throws. Tokens are only read from the
-`Authorization` header. Browser WebSockets can't set headers, so allow `?token=` just for that route with
-`auth.authMiddleware(allowQueryToken: true)`.
-
 > [!IMPORTANT]
-> Return `(user: null, error: null)` from `findById` for unknown users, so the login can't tell them apart from a
-> wrong password. Users need a `tokenVersion`, start it at `0`.
+> - Return `AuthResult.notFound()` for unknown users, so the login can't tell them apart from a wrong password.
+>   `AuthResult.error(response)` is sent to the client as it is.
+> - The JWT secret must be at least 32 bytes long, otherwise `JwtCodec` throws.
+> - `toJson()` of your user ends up in the login response. Leave out the password hash, the token version and the
+>   TOTP secret, `UserData` already does.
 
 ## How it works
 
@@ -89,16 +91,17 @@ sequenceDiagram
     participant API as Your API
 
     C->>A: POST /login {id, password}
-    A->>U: findById(id)
+    A->>U: findByLogin(id)
     U-->>A: user
     A->>A: check password (bcrypt)
+    A->>U: canLogin(user)
     opt two-factor enabled
         A-->>C: challengeToken
         C->>A: POST /2fa/verify {challengeToken, code}
     end
     A-->>C: access token + refresh token
     C->>API: request with Bearer access token
-    Note over API: authMiddleware checks signature,<br/>expiry and token version
+    Note over API: authMiddleware checks signature, expiry<br/>and token version, then loads the user
     C->>A: POST /refresh {refreshToken}
     A-->>C: new access token
 ```
@@ -118,29 +121,74 @@ All bodies are JSON. Paths are relative to where you mount `authRouter`.
 | `POST /refresh` | `refreshToken` | A new access token |
 | `POST /request-password-reset` | `id` | Always `200` |
 | `POST /reset-password` | `token`, `password` | Signs the user out everywhere |
+| `POST /change-password` 🔒 | `currentPassword`, `newPassword` | New tokens, other sessions are signed out |
 | `GET /verify-email?token=` | | HTML page (with `enableEmailVerification`) |
 | `POST /2fa/verify` | `challengeToken`, `code` | Tokens (with `enable2FA`) |
 | `POST /2fa/setup` 🔒 | `password` | `secret` and `otpauthUri` for a QR code |
 | `POST /2fa/enable` 🔒 | `code` | Recovery codes, shown once |
 | `POST /2fa/disable` 🔒 | `password`, `code` | |
 
-🔒 needs an access token.
+🔒 needs an access token, but no verified email.
+
+Registration, password reset and password change can be turned off with `enableRegistration`, `enablePasswordReset`
+and `enablePasswordChange` in `AuthSettings`. Their routes are gone then, and so is the need for their hooks.
 
 </details>
 
 <details>
-<summary><b>Links for password reset and email verification</b></summary>
+<summary><b>Protecting routes</b></summary>
 <br />
 
-Create the token in `sendPasswordResetMessage` and put it into the link you mail:
-
 ```dart
-final token = auth.createPasswordResetToken(user);
+auth.authMiddleware()                          // valid access token and, if enabled, a verified email
+auth.authMiddleware(optional: true)            // also lets requests without a token through
+auth.authMiddleware(allowQueryToken: true)     // also reads ?token=, only for browser WebSockets
+auth.authMiddleware(allowUnverifiedEmail: (req) => req.url.path == 'resend-verification')
+auth.authorize((user, req) => user.isAdmin)    // after authMiddleware, 403 otherwise
 ```
 
-Verification links use `auth.createEmailVerificationToken(user)` and point to `GET /verify-email?token=...`.
-Both tokens stop working once the user's `tokenVersion` changes, so raise it when the email address changes.
-The success and failure pages can be replaced through `EmailVerificationSettings`.
+Handlers read `req.authUser<MyUser>()` and `req.authJwt<MyJwt>()`, or `req.authUserOrNull<MyUser>()` behind an
+optional middleware. `req.url.path` is relative to the mount point and has no leading slash.
+
+Only allow `?token=` where a header is impossible, URLs end up in logs and browser history.
+
+For your own gates there is `auth.authenticate(request)`, which returns `Authenticated(user, jwt)`, `Anonymous()` or
+`Rejected(response)`.
+
+</details>
+
+<details>
+<summary><b>Hooks</b></summary>
+<br />
+
+| Hook | Needed for |
+|---|---|
+| `findById` | Always |
+| `findByLogin` | Optional, defaults to `findById`. Override it to log in with an email address |
+| `createUser` | `enableRegistration` |
+| `onEmailVerified` | `enableEmailVerification` |
+| `sendPasswordResetMessage` | `enablePasswordReset` |
+| `onPasswordChanged` | `enablePasswordReset`, `enablePasswordChange`. Store hash and the new token version together |
+| `validateRegistration`, `validatePassword` | Optional. Return a response to reject, runs before hashing |
+| `canLogin` | Optional. Return a response to refuse a login with the correct password, e.g. locked accounts |
+| `onLoginSucceeded`, `onLoginFailed` | Optional, e.g. for notifications or your own lockout |
+| Two-factor hooks | `enable2FA`, see below |
+
+</details>
+
+<details>
+<summary><b>Tokens for links</b></summary>
+<br />
+
+```dart
+auth.createPasswordResetToken(user)       // for sendPasswordResetMessage
+auth.createEmailVerificationToken(user)   // for a link to GET /verify-email?token=...
+auth.createToken(user, JwtType.accessToken, ttl: Duration(hours: 1))
+auth.issueTokens(user)                    // the same LoginResponse a login returns
+```
+
+Both link tokens stop working once the user's `tokenVersion` changes, so raise it when the email address changes.
+The success and failure pages of `/verify-email` can be replaced through `EmailVerificationSettings`.
 
 `/request-password-reset` doesn't wait for `sendPasswordResetMessage` and ignores its errors, so the response time
 doesn't reveal which users exist. Log failures inside the hook.
@@ -151,7 +199,7 @@ doesn't reveal which users exist. Log failures inside the hook.
 <summary><b>Two-factor authentication</b></summary>
 <br />
 
-Turn it on with `AuthSettings(enable2FA: true)`, fill `twoFactorEnabled` and `totpSecret` in `findById` and implement
+Turn it on with `AuthSettings(enable2FA: true)`, return `twoFactorEnabled` and `totpSecret` from your user and implement
 these hooks:
 
 | Hook | Job |
@@ -177,13 +225,13 @@ The two `consume` hooks are what stops a code from being used twice.
 | `AuthSettings.passwordResetTokenTTL` | 30 minutes |
 | `AuthSettings.emailVerificationTokenTTL` | 1 hour |
 | `AuthSettings.maxBodyBytes` | 64 KiB |
+| `AuthSettings.passwordHashRounds` | 12 |
 | `TwoFactorSettings.challengeTokenTTL` | 5 minutes |
 | `TwoFactorSettings.allowedDriftSteps` | 1 (30 seconds each way) |
 | `TwoFactorSettings.recoveryCodeCount` | 10 |
-| `DartAuth.hashRounds` | 12 |
 
 `DartAuth` also takes your own rate limiters (`loginLimiter`, `registerLimiter`, `passwordResetLimiter`,
-`twoFactorLimiter`) and error bodies:
+`passwordChangeLimiter`, `twoFactorLimiter`) and error bodies:
 
 ```dart
 errorResponses: ErrorResponses.defaults().override({
@@ -191,9 +239,31 @@ errorResponses: ErrorResponses.defaults().override({
 }),
 ```
 
-Need extra fields? Extend `UserData`, `LoginData`, `RegisterData` or `JwtData` and pass the matching `fromLoginJson`,
-`fromRegisterJson`, `jwtDataFor` and `JwtCodec.fromJson`. `UserData.toJson` leaves out `passwordHash` and
-`tokenVersion`, keep it that way when you override it, the user is part of the login response.
+The password change and two-factor limiters count per account. Your own limiters for them find the user id under
+`DartAuth.accountContextKey` in the request context.
+
+</details>
+
+<details>
+<summary><b>Your own user, login and token classes</b></summary>
+<br />
+
+Implement `AuthUser` on your own user class instead of extending `UserData`. For extra fields in the register body,
+extend `RegisterData` and pass `fromRegisterJson`. A login body with other keys, e.g. `email`, needs `fromLoginJson`
+returning a `LoginData`. Extra claims in the token need a `JwtData` subclass, `jwtDataFor` and `JwtCodec.fromJson`:
+
+```dart
+final auth = DartAuth<User, SignUp, Claims>(
+  userManager: Users(),
+  settings: const AuthSettings(),
+  jwt: JwtCodec(secret: secret, issuer: 'my-app', fromJson: Claims.fromJson),
+  fromLoginJson: (json) => LoginData(id: json['email'], password: json['password']),
+  fromRegisterJson: SignUp.fromJson,
+  jwtDataFor: (user, type) => Claims(id: user.id, type: type, tokenVersion: user.tokenVersion, email: user.email),
+);
+```
+
+Clients import `package:dart_auth/models.dart` for the request and response classes, without any server code.
 
 </details>
 

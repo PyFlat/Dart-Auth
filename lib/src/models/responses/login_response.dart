@@ -1,11 +1,11 @@
 import 'package:json_annotation/json_annotation.dart';
 
-import '../../../dart_auth.dart';
+import '../data/user_data.dart';
 
 part 'login_response.g.dart';
 
 @JsonSerializable(explicitToJson: true, genericArgumentFactories: true)
-class LoginResponse<TUser extends UserData> {
+class LoginResponse<TUser extends AuthUser> {
   final String token;
   final DateTime issuedAt;
   final DateTime expiresAt;

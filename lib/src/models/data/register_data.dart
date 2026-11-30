@@ -7,9 +7,6 @@ class RegisterData {
   final String id;
   final String password;
 
-  @JsonKey(includeFromJson: false, includeToJson: false)
-  String? passwordHash;
-
   RegisterData({required this.id, required this.password});
 
   factory RegisterData.fromJson(Map<String, dynamic> json) =>

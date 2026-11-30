@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:dart_auth/dart_auth.dart';
@@ -7,146 +6,145 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart';
 import 'package:shelf_router/shelf_router.dart';
 
-List<UserData> _users = [];
-
-class UserManagerImpl extends UserManager<UserData, RegisterData> {
+class User implements AuthUser {
   @override
-  Future<UserOrError<UserData>> findById({required String id}) async {
-    for (final user in _users) {
-      if (user.id == id) {
-        return (user: user, error: null);
-      }
-    }
-    return (user: null, error: null);
+  final String id;
+  @override
+  final String? passwordHash;
+  @override
+  final int tokenVersion;
+  @override
+  final bool emailVerified;
+  final bool isAdmin;
+
+  User({
+    required this.id,
+    this.passwordHash,
+    this.tokenVersion = 0,
+    this.emailVerified = false,
+    this.isAdmin = false,
+  });
+
+  @override
+  bool get twoFactorEnabled => false;
+
+  @override
+  String? get totpSecret => null;
+
+  @override
+  Map<String, dynamic> toJson() => {'id': id, 'isAdmin': isAdmin};
+}
+
+final _users = <String, User>{};
+
+class Users extends UserManager<User, RegisterData> {
+  @override
+  Future<AuthResult<User>> findById({required String id}) async {
+    final user = _users[id];
+    return user == null ? AuthResult.notFound() : AuthResult.ok(user);
   }
 
   @override
-  Future<UserOrError<UserData>> createUser({
-    required RegisterData registerData,
+  Future<AuthResult<User>> createUser({
+    required RegisterData data,
+    required String passwordHash,
   }) async {
-    final user = UserData(
-      id: registerData.id,
-      passwordHash: registerData.passwordHash!,
-      tokenVersion: 0,
-    );
-    _users.add(user);
-    return (user: user, error: null);
-  }
-
-  @override
-  Future<bool> onEmailVerified({required String id}) async {
-    final findResult = await findById(id: id);
-    if (findResult.user == null) {
-      return false;
+    if (_users.containsKey(data.id)) {
+      return AuthResult.error(
+        JsonResponse.conflict({'error': 'User already exists'}),
+      );
     }
-    return true;
+    final user = User(id: data.id, passwordHash: passwordHash);
+    _users[user.id] = user;
+    return AuthResult.ok(user);
   }
 
   @override
-  Future<void> sendPasswordResetMessage({required UserData user}) async {
-    print('Password reset requested for user ${user.id}.');
-  }
+  Future<Response?> validatePassword({required String password}) async =>
+      password.length < 10
+      ? JsonResponse.badRequest({'error': 'Password too short'})
+      : null;
 
   @override
-  Future<bool> onPasswordReset({
-    required UserData user,
-    required String newPasswordHash,
-    required int newTokenVersion,
-  }) async {
-    final index = _users.indexWhere((u) => u.id == user.id);
-    if (index == -1) {
-      return false;
-    }
-    _users[index] = UserData(
+  Future<bool> onEmailVerified({required User user}) async {
+    _users[user.id] = User(
       id: user.id,
-      passwordHash: newPasswordHash,
-      tokenVersion: newTokenVersion,
+      passwordHash: user.passwordHash,
+      tokenVersion: user.tokenVersion,
+      emailVerified: true,
+      isAdmin: user.isAdmin,
+    );
+    return true;
+  }
+
+  @override
+  Future<void> sendPasswordResetMessage({required User user}) async {
+    print('Reset link: ${auth.createPasswordResetToken(user)}');
+  }
+
+  @override
+  Future<bool> onPasswordChanged({
+    required User user,
+    required String passwordHash,
+    required int tokenVersion,
+  }) async {
+    _users[user.id] = User(
+      id: user.id,
+      passwordHash: passwordHash,
+      tokenVersion: tokenVersion,
       emailVerified: user.emailVerified,
+      isAdmin: user.isAdmin,
     );
     return true;
   }
 }
 
-extension RequestJWTPayload on Request {
-  JwtData get jwtPayload {
-    final payload = context[DartAuth.jwtContextKey];
-    if (payload is JwtData) {
-      return payload;
-    }
-    throw StateError('JWT payload is not of type JwtData');
-  }
-}
+final auth = DartAuth<User, RegisterData, JwtData>(
+  userManager: Users(),
+  settings: AuthSettings(enableEmailVerification: true),
+  jwt: JwtCodec(
+    secret: Platform.environment['JWT_SECRET']!,
+    issuer: 'dart_auth-example',
+  ),
+);
 
 void main() async {
-  final userManager = UserManagerImpl();
+  final api = Router()
+    ..get('/me', (Request request) {
+      final user = request.authUser<User>();
+      return JsonResponse.ok(user.toJson());
+    })
+    ..get('/verification-link', (Request request) {
+      final token = auth.createEmailVerificationToken(request.authUser<User>());
+      return JsonResponse.ok({
+        'link': 'http://localhost:8080/auth/verify-email?token=$token',
+      });
+    })
+    ..mount(
+      '/admin/',
+      const Pipeline()
+          .addMiddleware(auth.authorize((user, _) => user.isAdmin))
+          .addHandler((Request request) => JsonResponse.ok({'admin': true})),
+    );
 
-  final auth = DartAuth(
-    userManager: userManager,
-    settings: AuthSettings(enableEmailVerification: true),
-    jwt: JwtCodec(
-      secret: Platform.environment['JWT_SECRET']!,
-      issuer: 'dart_auth-example',
-    ),
+  final handler = Router()
+    ..mount('/auth/', auth.authRouter.call)
+    ..mount(
+      '/api/',
+      const Pipeline()
+          .addMiddleware(
+            auth.authMiddleware(
+              allowUnverifiedEmail: (req) =>
+                  req.url.path == 'verification-link',
+            ),
+          )
+          .addHandler(api.call),
+    );
+
+  final server = await serve(
+    const Pipeline().addMiddleware(logRequests()).addHandler(handler.call),
+    'localhost',
+    8080,
   );
-
-  Router buildPublicApiRouter() {
-    final router = Router();
-
-    router.mount('/api/v1/auth/', auth.authRouter.call);
-
-    return router;
-  }
-
-  Router buildProtectedApiRouter() {
-    final router = Router();
-
-    router.mount(
-      '/test',
-      (Router()..get('/', (Request request) async {
-            final jwtData = request.jwtPayload;
-            final user = (await userManager.findById(id: jwtData.id)).user;
-
-            user?.tokenVersion = (user.tokenVersion ?? 0) + 1;
-
-            return JsonResponse.ok({
-              'message': 'Hello, ${jwtData.id}!',
-              'tokenVersion': user?.tokenVersion,
-            });
-          }))
-          .call,
-    );
-
-    router.mount(
-      '/get-verification-link',
-      (Router()..get('/', (Request request) async {
-            final user = (await userManager.findById(
-              id: request.jwtPayload.id,
-            )).user!;
-
-            final verificationToken = auth.createEmailVerificationToken(user);
-
-            final verificationLink =
-                'http://localhost:8080/api/v1/auth/verify-email?token=$verificationToken';
-
-            return JsonResponse.ok({'verificationLink': verificationLink});
-          }))
-          .call,
-    );
-
-    return router;
-  }
-
-  final basePipeline = const Pipeline().addMiddleware(logRequests());
-
-  final publicHandler = basePipeline.addHandler(buildPublicApiRouter().call);
-
-  final protectedHandler = basePipeline
-      .addMiddleware(auth.authMiddleware())
-      .addHandler(buildProtectedApiRouter().call);
-
-  final cascade = Cascade().add(publicHandler).add(protectedHandler).handler;
-
-  final server = await serve(cascade, 'localhost', 8080);
-
   print('Serving at http://${server.address.host}:${server.port}');
 }

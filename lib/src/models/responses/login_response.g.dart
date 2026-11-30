@@ -6,7 +6,7 @@ part of 'login_response.dart';
 // JsonSerializableGenerator
 // **************************************************************************
 
-LoginResponse<TUser> _$LoginResponseFromJson<TUser extends UserData>(
+LoginResponse<TUser> _$LoginResponseFromJson<TUser extends AuthUser>(
   Map<String, dynamic> json,
   TUser Function(Object? json) fromJsonTUser,
 ) => LoginResponse<TUser>(
@@ -18,7 +18,7 @@ LoginResponse<TUser> _$LoginResponseFromJson<TUser extends UserData>(
   user: fromJsonTUser(json['user']),
 );
 
-Map<String, dynamic> _$LoginResponseToJson<TUser extends UserData>(
+Map<String, dynamic> _$LoginResponseToJson<TUser extends AuthUser>(
   LoginResponse<TUser> instance,
   Object? Function(TUser value) toJsonTUser,
 ) => <String, dynamic>{

@@ -1,6 +1,10 @@
 class AuthSettings {
+  final bool enableRegistration;
+  final bool enablePasswordReset;
+  final bool enablePasswordChange;
   final bool enableEmailVerification;
   final bool enable2FA;
+  final int passwordHashRounds;
   final Duration accessTokenTTL;
   final Duration refreshTokenTTL;
   final Duration passwordResetTokenTTL;
@@ -10,8 +14,12 @@ class AuthSettings {
   final TwoFactorSettings twoFactorSettings;
 
   const AuthSettings({
+    this.enableRegistration = true,
+    this.enablePasswordReset = true,
+    this.enablePasswordChange = true,
     this.enableEmailVerification = false,
     this.enable2FA = false,
+    this.passwordHashRounds = 12,
     this.accessTokenTTL = const Duration(minutes: 60),
     this.refreshTokenTTL = const Duration(days: 30),
     this.passwordResetTokenTTL = const Duration(minutes: 30),

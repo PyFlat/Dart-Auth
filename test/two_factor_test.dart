@@ -19,60 +19,41 @@ class _Stored {
   _Stored(this.passwordHash);
 }
 
-class _LegacyManager extends UserManager<UserData, RegisterData> {
+class _MinimalManager extends UserManager<UserData, RegisterData> {
   @override
-  Future<UserOrError<UserData>> findById({required String id}) async =>
-      (user: null, error: null);
-
-  @override
-  Future<UserOrError<UserData>> createUser({
-    required RegisterData registerData,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<bool> onEmailVerified({required String id}) async => false;
-
-  @override
-  Future<void> sendPasswordResetMessage({required UserData user}) async {}
-
-  @override
-  Future<bool> onPasswordReset({
-    required UserData user,
-    required String newPasswordHash,
-    required int newTokenVersion,
-  }) async => false;
+  Future<AuthResult<UserData>> findById({required String id}) async =>
+      const AuthResult.notFound();
 }
 
-class _Manager extends _LegacyManager {
+class _Manager extends UserManager<UserData, RegisterData> {
   final Map<String, _Stored> users = {};
 
   @override
-  Future<UserOrError<UserData>> findById({required String id}) async {
+  Future<AuthResult<UserData>> findById({required String id}) async {
     final stored = users[id];
     if (stored == null) {
-      return (user: null, error: null);
+      return const AuthResult.notFound();
     }
-    return (
-      user: UserData(
+    return AuthResult.ok(
+      UserData(
         id: id,
         passwordHash: stored.passwordHash,
         tokenVersion: stored.tokenVersion,
         twoFactorEnabled: stored.enabled,
         totpSecret: stored.secret,
       ),
-      error: null,
     );
   }
 
   @override
-  Future<bool> onPasswordReset({
+  Future<bool> onPasswordChanged({
     required UserData user,
-    required String newPasswordHash,
-    required int newTokenVersion,
+    required String passwordHash,
+    required int tokenVersion,
   }) async {
     users[user.id]!
-      ..passwordHash = newPasswordHash
-      ..tokenVersion = newTokenVersion;
+      ..passwordHash = passwordHash
+      ..tokenVersion = tokenVersion;
     return true;
   }
 
@@ -135,7 +116,7 @@ RateLimiter _openLimiter() => RateLimiter(
   getIpFromRequest: (_) => 'test',
 );
 
-typedef _Auth = DartAuth<UserData, LoginData, RegisterData, JwtData>;
+typedef _Auth = DartAuth<UserData, RegisterData, JwtData>;
 
 _Auth _buildAuth(
   _Manager manager, {
@@ -143,12 +124,11 @@ _Auth _buildAuth(
   RateLimiter? twoFactorLimiter,
 }) => _Auth(
   userManager: manager,
-  settings: AuthSettings(enable2FA: enable2FA),
+  settings: AuthSettings(enable2FA: enable2FA, passwordHashRounds: 4),
   jwt: JwtCodec(
     secret: 'test-secret-with-at-least-32-bytes',
     issuer: 'test-issuer',
   ),
-  hashRounds: 4,
   loginLimiter: _openLimiter(),
   twoFactorLimiter: twoFactorLimiter ?? _openLimiter(),
 );
@@ -243,14 +223,19 @@ void main() {
   });
 
   group('UserData', () {
-    test('never serializes the TOTP secret', () {
+    test('never serializes secrets', () {
       final json = UserData(
         id: 'a',
+        passwordHash: 'HASH',
+        tokenVersion: 3,
         totpSecret: 'SECRET',
         twoFactorEnabled: true,
       ).toJson();
-      expect(json.containsKey('totpSecret'), isFalse);
-      expect(json['twoFactorEnabled'], isTrue);
+      expect(json, {
+        'id': 'a',
+        'emailVerified': false,
+        'twoFactorEnabled': true,
+      });
     });
   });
 
@@ -528,12 +513,11 @@ void main() {
       await enable();
       final limited = _Auth(
         userManager: manager,
-        settings: const AuthSettings(enable2FA: true),
+        settings: const AuthSettings(enable2FA: true, passwordHashRounds: 4),
         jwt: JwtCodec(
           secret: 'test-secret-with-at-least-32-bytes',
           issuer: 'test-issuer',
         ),
-        hashRounds: 4,
       );
       final challenge = await login();
 
@@ -557,9 +541,9 @@ void main() {
     });
   });
 
-  test('hooks stay optional for existing UserManager implementations', () {
+  test('two-factor hooks are optional until enable2FA is set', () {
     expect(
-      () => _LegacyManager().consumeTotpCounter(
+      () => _MinimalManager().consumeTotpCounter(
         user: UserData(id: 'a'),
         counter: 1,
       ),

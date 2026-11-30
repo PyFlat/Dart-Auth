@@ -1,4 +1,40 @@
-## Unreleased
+## 2.0.0
+
+Breaking, see the migration below.
+
+- `DartAuth` has three type parameters: `DartAuth<TUser, TRegister, TJwt>`.
+- `UserManager` lookups return `AuthResult.ok(user)`, `AuthResult.notFound()` or `AuthResult.error(response)`.
+- Users implement `AuthUser`. `UserData` is one implementation with final, non-null fields.
+- `findByLogin` looks up the user for login and password reset, by default with `findById`.
+- `createUser` gets the hash as `passwordHash`, `RegisterData.passwordHash` is gone.
+- `onPasswordReset` is now `onPasswordChanged` and also runs for `/change-password`.
+- `onEmailVerified` gets the user instead of the id.
+- Only `findById` is required, the other hooks only for the features that use them.
+- New hooks: `validateRegistration`, `validatePassword`, `canLogin`, `onLoginSucceeded`, `onLoginFailed`.
+- New `POST /change-password`, and `enableRegistration`, `enablePasswordReset`, `enablePasswordChange`.
+- `authMiddleware` puts the user into the request, read with `req.authUser<T>()` and `req.authJwt<T>()`.
+- `authMiddleware(optional: true)`, `allowUnverifiedEmail` instead of `excludeEmailVerifiedPaths`.
+- New `authorize`, `authenticate`, `createToken` and `issueTokens`.
+- `jwtDataFor` replaces `jwtDataFromUser`, `refreshJwtDataFromUser` and `twoFactorJwtDataFromUser`.
+- `hashRounds` is now `AuthSettings.passwordHashRounds`.
+- `twoFactorUserContextKey` is now `accountContextKey`, the context keys start with `dart_auth.`.
+- New `package:dart_auth/models.dart` for clients, without server code.
+
+### Migration
+
+1. Drop `TLogin` from `DartAuth<...>`. A custom login body stays with `fromLoginJson`, which returns a `LoginData`.
+2. Let your user class `implements AuthUser` instead of `extends UserData`. `tokenVersion`, `emailVerified` and
+   `twoFactorEnabled` are non-null, `toJson()` must leave out hash, token version and TOTP secret.
+3. Return `AuthResult` from `findById` and `createUser`. Unknown users are `AuthResult.notFound()`, not an error.
+4. If users log in with something other than their id, override `findByLogin` and return `findById` to ids only.
+5. Rename `onPasswordReset` to `onPasswordChanged` (`passwordHash`, `tokenVersion`) and change `onEmailVerified`
+   to take the user. Move validation from `createUser` into `validateRegistration`.
+6. Replace the three `*JwtDataFromUser` callbacks with one `jwtDataFor: (user, type) => ...`.
+7. Replace casts of `request.context[DartAuth.jwtContextKey]` with `request.authJwt<T>()` or `request.authUser<T>()`.
+8. Replace `excludeEmailVerifiedPaths: [...]` with `allowUnverifiedEmail: (req) => ...`.
+9. Move `hashRounds` to `AuthSettings(passwordHashRounds: ...)`.
+
+## 1.1.0
 
 - `UserData.toJson` no longer contains `passwordHash` and `tokenVersion`.
 - `authMiddleware` reads `?token=` only with `allowQueryToken: true`, the `Authorization` header always wins.
