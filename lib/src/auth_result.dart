@@ -5,7 +5,6 @@ sealed class AuthResult<T> {
 
   const factory AuthResult.ok(T user) = AuthOk<T>;
 
-  /// For unknown users, the login then answers like for a wrong password.
   const factory AuthResult.notFound() = AuthNotFound<T>;
 
   const factory AuthResult.error(Response response) = AuthError<T>;

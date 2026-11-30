@@ -10,8 +10,7 @@ abstract interface class AuthUser {
   bool get twoFactorEnabled;
   String? get totpSecret;
 
-  /// Sent to the client in login and register responses, so it must leave out
-  /// [passwordHash], [tokenVersion] and [totpSecret].
+  /// Sent to clients, never include secrets.
   Map<String, dynamic> toJson();
 }
 

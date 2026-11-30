@@ -11,6 +11,10 @@ RefreshResponse _$RefreshResponseFromJson(Map<String, dynamic> json) =>
       token: json['token'] as String,
       issuedAt: DateTime.parse(json['issuedAt'] as String),
       expiresAt: DateTime.parse(json['expiresAt'] as String),
+      refreshToken: json['refreshToken'] as String?,
+      refreshExpiresAt: json['refreshExpiresAt'] == null
+          ? null
+          : DateTime.parse(json['refreshExpiresAt'] as String),
     );
 
 Map<String, dynamic> _$RefreshResponseToJson(RefreshResponse instance) =>
@@ -18,4 +22,6 @@ Map<String, dynamic> _$RefreshResponseToJson(RefreshResponse instance) =>
       'token': instance.token,
       'issuedAt': instance.issuedAt.toIso8601String(),
       'expiresAt': instance.expiresAt.toIso8601String(),
+      'refreshToken': ?instance.refreshToken,
+      'refreshExpiresAt': ?instance.refreshExpiresAt?.toIso8601String(),
     };

@@ -1,3 +1,13 @@
+## 2.1.0
+
+- Optional sessions with `AuthSettings(enableSessions: true)` and the session hooks of `UserManager`: rotating refresh
+  tokens with reuse detection, `/logout`, `/logout-everywhere`, `GET /sessions` and `DELETE /sessions/<id>`.
+- With sessions, turning two-factor on or off ends all other sessions and returns new `tokens`.
+- JWT refresh tokens are turned into sessions on their next refresh once sessions are on.
+- `RefreshResponse` has `refreshToken` and `refreshExpiresAt` when a session was rotated.
+- New `startSession`, `SessionTokens`, `SessionInfo` and `AuthSession`.
+- Logins are locked for a login after `maxFailedLogins` (10) wrong passwords within `failedLoginWindow` (15 minutes).
+
 ## 2.0.0
 
 Breaking, see the migration below.

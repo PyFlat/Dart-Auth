@@ -1,20 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:pyflat_shared_utils/pyflat_shared_utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 
 import 'auth_result.dart';
 import 'auth_settings.dart';
+import 'failed_logins.dart';
 import 'jwt_codec.dart';
+import 'models/data/auth_session.dart';
 import 'models/data/jwt_data.dart';
 import 'models/data/login_data.dart';
 import 'models/data/register_data.dart';
 import 'models/data/user_data.dart';
 import 'models/responses/login_response.dart';
 import 'models/responses/refresh_response.dart';
+import 'models/responses/session_tokens.dart';
 import 'models/responses/two_factor_responses.dart';
 import 'password_hasher.dart';
 import 'totp.dart';
@@ -67,6 +72,7 @@ class ErrorResponses {
       ErrorType.twoFactorNotEnabled: const {
         'error': 'Two-factor authentication is not enabled',
       },
+      ErrorType.sessionNotFound: const {'error': 'Session not found'},
     });
   }
 
@@ -95,6 +101,7 @@ enum ErrorType {
   tooManyTwoFactorAttempts,
   twoFactorAlreadyEnabled,
   twoFactorNotEnabled,
+  sessionNotFound,
 }
 
 extension AuthRequest on Request {
@@ -135,6 +142,7 @@ class DartAuth<
   final RateLimiter _passwordResetLimiter;
   final RateLimiter _passwordChangeLimiter;
   final RateLimiter _twoFactorLimiter;
+  final FailedLogins _failedLogins;
 
   static const jwtContextKey = 'dart_auth.jwt';
   static const userContextKey = 'dart_auth.user';
@@ -191,7 +199,11 @@ class DartAuth<
        _passwordChangeLimiter =
            passwordChangeLimiter ?? _accountLimiter(maxPerWindow: 5),
        _twoFactorLimiter =
-           twoFactorLimiter ?? _accountLimiter(maxPerWindow: 10) {
+           twoFactorLimiter ?? _accountLimiter(maxPerWindow: 10),
+       _failedLogins = FailedLogins(
+         max: settings.maxFailedLogins,
+         window: settings.failedLoginWindow,
+       ) {
     _dummyPasswordHash = _passwordHasher.hash(
       'dart_auth-timing-safety-dummy-password',
     );
@@ -238,9 +250,6 @@ class DartAuth<
     };
   }
 
-  /// Only enable [allowQueryToken] where a header is impossible, URLs end up
-  /// in logs and browser history. In [allowUnverifiedEmail], `request.url.path`
-  /// is relative to the mount point and has no leading slash.
   Middleware authMiddleware({
     bool allowQueryToken = false,
     bool optional = false,
@@ -314,6 +323,13 @@ class DartAuth<
       r.post('/change-password', protected(_changePassword));
     }
 
+    if (settings.enableSessions) {
+      r.post('/logout', _logout);
+      r.post('/logout-everywhere', protected(_logoutEverywhere));
+      r.get('/sessions', protected(_listSessions));
+      r.delete('/sessions/<id>', protected(_revokeOwnSession));
+    }
+
     if (settings.enable2FA) {
       r.post('/2fa/verify', _verifyTwoFactor);
       r.post('/2fa/setup', protected(_setupTwoFactor));
@@ -336,16 +352,90 @@ class DartAuth<
   String createPasswordResetToken(TUser user) =>
       createToken(user, JwtType.passwordResetToken);
 
-  LoginResponse<TUser> issueTokens(TUser user) {
+  LoginResponse<TUser> issueTokens(TUser user) =>
+      _loginResponse(_statelessTokens(user), user);
+
+  Future<SessionTokens> startSession(TUser user, {String? userAgent}) async {
     final now = DateTime.now().toUtc();
-    return LoginResponse<TUser>(
+    final secret = _randomToken(32);
+    final session = AuthSession(
+      id: _randomToken(16),
+      userId: user.id,
+      tokenHash: _hashSecret(secret),
+      tokenVersion: user.tokenVersion,
+      createdAt: now,
+      lastUsedAt: now,
+      expiresAt: now.add(settings.refreshTokenTTL),
+      userAgent: userAgent,
+    );
+    await userManager.createSession(session: session);
+    return SessionTokens(
+      token: createToken(user, JwtType.accessToken),
+      issuedAt: now,
+      expiresAt: now.add(settings.accessTokenTTL),
+      refreshToken: '${session.id}.$secret',
+      refreshExpiresAt: session.expiresAt,
+    );
+  }
+
+  SessionTokens _statelessTokens(TUser user) {
+    final now = DateTime.now().toUtc();
+    return SessionTokens(
       token: createToken(user, JwtType.accessToken),
       issuedAt: now,
       expiresAt: now.add(settings.accessTokenTTL),
       refreshToken: createToken(user, JwtType.refreshToken),
       refreshExpiresAt: now.add(settings.refreshTokenTTL),
-      user: user,
     );
+  }
+
+  Future<SessionTokens> _tokensFor(TUser user, Request req) async =>
+      settings.enableSessions
+      ? startSession(user, userAgent: _userAgent(req))
+      : _statelessTokens(user);
+
+  LoginResponse<TUser> _loginResponse(SessionTokens tokens, TUser user) =>
+      LoginResponse<TUser>(
+        token: tokens.token,
+        issuedAt: tokens.issuedAt,
+        expiresAt: tokens.expiresAt,
+        refreshToken: tokens.refreshToken,
+        refreshExpiresAt: tokens.refreshExpiresAt,
+        user: user,
+      );
+
+  static String? _userAgent(Request req) {
+    final agent = req.headers['user-agent'];
+    return agent != null && agent.length > 256
+        ? agent.substring(0, 256)
+        : agent;
+  }
+
+  static final _random = Random.secure();
+
+  static String _randomToken(int bytes) => base64Url
+      .encode(List.generate(bytes, (_) => _random.nextInt(256)))
+      .replaceAll('=', '');
+
+  static String _hashSecret(String secret) =>
+      sha256.convert(utf8.encode(secret)).toString();
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) {
+      return false;
+    }
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  static (String, String)? _splitSessionToken(String token) {
+    final parts = token.split('.');
+    return parts.length == 2 && parts[0].isNotEmpty && parts[1].isNotEmpty
+        ? (parts[0], parts[1])
+        : null;
   }
 
   Future<bool> verifyPassword({
@@ -377,8 +467,23 @@ class DartAuth<
   Response _internalError() =>
       JsonResponse.internalServerError(_errors[ErrorType.internalServerError]);
 
-  Response _tokensResponse(TUser user) =>
-      JsonResponse.ok(issueTokens(user).toJson((user) => user.toJson()));
+  Future<Response> _tokensResponse(TUser user, Request req) async =>
+      JsonResponse.ok(
+        _loginResponse(
+          await _tokensFor(user, req),
+          user,
+        ).toJson((user) => user.toJson()),
+      );
+
+  Response _refreshResponse(SessionTokens tokens) => JsonResponse.ok(
+    RefreshResponse(
+      token: tokens.token,
+      issuedAt: tokens.issuedAt,
+      expiresAt: tokens.expiresAt,
+      refreshToken: tokens.refreshToken,
+      refreshExpiresAt: tokens.refreshExpiresAt,
+    ).toJson(),
+  );
 
   Future<Object?> _readJson(Request req) async {
     final limit = settings.maxBodyBytes;
@@ -465,6 +570,12 @@ class DartAuth<
       return _invalidBody();
     }
 
+    if (_failedLogins.isLocked(login.id)) {
+      return JsonResponse.tooManyRequests(
+        _errors[ErrorType.tooManyLoginAttempts],
+      );
+    }
+
     final result = await userManager.findByLogin(login: login.id);
     final user = result.userOrNull;
 
@@ -478,9 +589,11 @@ class DartAuth<
     }
 
     if (!ok || user == null || user.passwordHash == null) {
+      _failedLogins.add(login.id);
       await userManager.onLoginFailed(login: login.id, request: req);
       return JsonResponse.forbidden(_errors[ErrorType.invalidLoginCredentials]);
     }
+    _failedLogins.clear(login.id);
 
     final refused = await userManager.canLogin(user: user, request: req);
     if (refused != null) {
@@ -498,7 +611,7 @@ class DartAuth<
     }
 
     await userManager.onLoginSucceeded(user: user, request: req);
-    return _tokensResponse(user);
+    return _tokensResponse(user, req);
   }
 
   Future<Response> _refresh(Request req) async {
@@ -507,12 +620,21 @@ class DartAuth<
       return _invalidBody();
     }
 
-    final (:user, :error) = await _userOfToken(
-      fields['refreshToken']!,
-      JwtType.refreshToken,
-    );
+    final token = fields['refreshToken']!;
+    final sessionToken = _splitSessionToken(token);
+    if (settings.enableSessions && sessionToken != null) {
+      return _refreshSession(sessionToken.$1, sessionToken.$2);
+    }
+
+    final (:user, :error) = await _userOfToken(token, JwtType.refreshToken);
     if (user == null) {
       return error!;
+    }
+
+    if (settings.enableSessions) {
+      return _refreshResponse(
+        await startSession(user, userAgent: _userAgent(req)),
+      );
     }
 
     final now = DateTime.now().toUtc();
@@ -523,6 +645,135 @@ class DartAuth<
         expiresAt: now.add(settings.accessTokenTTL),
       ).toJson(),
     );
+  }
+
+  Future<Response> _refreshSession(String id, String secret) async {
+    final session = await userManager.findSession(id: id);
+    if (session == null) {
+      return _unauthorized(ErrorType.invalidPayload);
+    }
+
+    final now = DateTime.now().toUtc();
+    final hash = _hashSecret(secret);
+    if (!_constantTimeEquals(hash, session.tokenHash)) {
+      final justRotated =
+          _constantTimeEquals(hash, session.previousTokenHash ?? '') &&
+          now.difference(session.lastUsedAt) < settings.sessionRotationGrace;
+      // An older token used again means it was copied, so end the session.
+      if (!justRotated) {
+        await userManager.revokeSession(id: id);
+      }
+      return _unauthorized(ErrorType.invalidPayload);
+    }
+
+    if (!now.isBefore(session.expiresAt)) {
+      await userManager.revokeSession(id: id);
+      return _unauthorized(ErrorType.invalidPayload);
+    }
+
+    switch (await userManager.findById(id: session.userId)) {
+      case AuthError(:final response):
+        return response;
+      case AuthNotFound():
+        await userManager.revokeSession(id: id);
+        return _unauthorized(ErrorType.invalidUser);
+      case AuthOk(:final user) when user.tokenVersion != session.tokenVersion:
+        await userManager.revokeSession(id: id);
+        return _unauthorized(ErrorType.invalidTokenVersion);
+      case AuthOk(:final user):
+        final next = _randomToken(32);
+        final rotated = session.rotate(
+          tokenHash: _hashSecret(next),
+          now: now,
+          expiresAt: now.add(settings.refreshTokenTTL),
+        );
+        final ok = await userManager.rotateSession(
+          session: rotated,
+          fromTokenHash: session.tokenHash,
+        );
+        if (!ok) {
+          return _unauthorized(ErrorType.invalidPayload);
+        }
+        return _refreshResponse(
+          SessionTokens(
+            token: createToken(user, JwtType.accessToken),
+            issuedAt: now,
+            expiresAt: now.add(settings.accessTokenTTL),
+            refreshToken: '$id.$next',
+            refreshExpiresAt: rotated.expiresAt,
+          ),
+        );
+    }
+  }
+
+  Future<Response> _logout(Request req) async {
+    final fields = await _parseStringFields(req, ['refreshToken']);
+    if (fields == null) {
+      return _invalidBody();
+    }
+
+    final parts = _splitSessionToken(fields['refreshToken']!);
+    if (parts != null) {
+      final session = await userManager.findSession(id: parts.$1);
+      final hash = _hashSecret(parts.$2);
+      if (session != null &&
+          (_constantTimeEquals(hash, session.tokenHash) ||
+              _constantTimeEquals(hash, session.previousTokenHash ?? ''))) {
+        await userManager.revokeSession(id: session.id);
+      }
+    }
+
+    return JsonResponse.ok({'message': 'Signed out'});
+  }
+
+  Future<Response> _logoutEverywhere(Request req) async {
+    final user = req.authUser<TUser>();
+    final ok = await userManager.onTokenVersionChanged(
+      user: user,
+      tokenVersion: user.tokenVersion + 1,
+    );
+    if (!ok) {
+      return _internalError();
+    }
+    return JsonResponse.ok({'message': 'Signed out everywhere'});
+  }
+
+  Future<Response> _listSessions(Request req) async {
+    final user = req.authUser<TUser>();
+    final now = DateTime.now().toUtc();
+    final sessions = await userManager.listSessions(user: user);
+    return JsonResponse.ok({
+      'sessions': [
+        for (final session in sessions)
+          if (session.userId == user.id &&
+              session.tokenVersion == user.tokenVersion &&
+              now.isBefore(session.expiresAt))
+            session.toInfo().toJson(),
+      ],
+    });
+  }
+
+  Future<Response> _revokeOwnSession(Request req) async {
+    final user = req.authUser<TUser>();
+    final session = await userManager.findSession(id: req.params['id']!);
+    if (session == null || session.userId != user.id) {
+      return JsonResponse.notFound(_errors[ErrorType.sessionNotFound]);
+    }
+    await userManager.revokeSession(id: session.id);
+    return JsonResponse.ok({'message': 'Session revoked'});
+  }
+
+  Future<SessionTokens?> _restartSessions(TUser user, Request req) async {
+    final ok = await userManager.onTokenVersionChanged(
+      user: user,
+      tokenVersion: user.tokenVersion + 1,
+    );
+    final reloaded = ok
+        ? (await userManager.findById(id: user.id)).userOrNull
+        : null;
+    return reloaded == null
+        ? null
+        : startSession(reloaded, userAgent: _userAgent(req));
   }
 
   Future<Response> _register(Request req) async {
@@ -653,7 +904,7 @@ class DartAuth<
     }
 
     return switch (await userManager.findById(id: user.id)) {
-      AuthOk(:final user) => _tokensResponse(user),
+      AuthOk(:final user) => await _tokensResponse(user, req),
       AuthError(:final response) => response,
       AuthNotFound() => _unauthorized(ErrorType.invalidUser),
     };
@@ -741,7 +992,7 @@ class DartAuth<
     }
 
     await userManager.onLoginSucceeded(user: user, request: req);
-    return _tokensResponse(user);
+    return _tokensResponse(user, req);
   }
 
   Future<Response> _setupTwoFactor(Request req) async {
@@ -822,8 +1073,19 @@ class DartAuth<
       return _internalError();
     }
 
+    SessionTokens? tokens;
+    if (settings.enableSessions) {
+      tokens = await _restartSessions(user, req);
+      if (tokens == null) {
+        return _internalError();
+      }
+    }
+
     return JsonResponse.ok(
-      TwoFactorEnableResponse(recoveryCodes: recoveryCodes).toJson(),
+      TwoFactorEnableResponse(
+        recoveryCodes: recoveryCodes,
+        tokens: tokens,
+      ).toJson(),
     );
   }
 
@@ -855,6 +1117,17 @@ class DartAuth<
       return _internalError();
     }
 
-    return JsonResponse.ok({'message': 'Two-factor authentication disabled'});
+    SessionTokens? tokens;
+    if (settings.enableSessions) {
+      tokens = await _restartSessions(user, req);
+      if (tokens == null) {
+        return _internalError();
+      }
+    }
+
+    return JsonResponse.ok({
+      'message': 'Two-factor authentication disabled',
+      'tokens': ?tokens?.toJson(),
+    });
   }
 }

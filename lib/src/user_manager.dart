@@ -1,6 +1,7 @@
 import 'package:shelf/shelf.dart';
 
 import 'auth_result.dart';
+import 'models/data/auth_session.dart';
 import 'models/data/register_data.dart';
 import 'models/data/user_data.dart';
 
@@ -50,6 +51,29 @@ abstract class UserManager<
     required String login,
     required Request request,
   }) async {}
+
+  Future<void> createSession({required AuthSession session}) =>
+      _hookMissing('AuthSettings.enableSessions');
+
+  Future<AuthSession?> findSession({required String id}) =>
+      _hookMissing('AuthSettings.enableSessions');
+
+  /// Must be atomic: false unless the stored tokenHash equals [fromTokenHash].
+  Future<bool> rotateSession({
+    required AuthSession session,
+    required String fromTokenHash,
+  }) => _hookMissing('AuthSettings.enableSessions');
+
+  Future<void> revokeSession({required String id}) =>
+      _hookMissing('AuthSettings.enableSessions');
+
+  Future<List<AuthSession>> listSessions({required TUser user}) =>
+      _hookMissing('AuthSettings.enableSessions');
+
+  Future<bool> onTokenVersionChanged({
+    required TUser user,
+    required int tokenVersion,
+  }) => _hookMissing('AuthSettings.enableSessions');
 
   Future<bool> onTwoFactorSetup({
     required TUser user,

@@ -12,6 +12,7 @@
 You bring the user storage, dart_auth brings the routes, the tokens and the security details.
 
 - 🔑 Login, registration, refresh tokens, password reset, password change and email verification
+- 📋 Optional sessions with rotating refresh tokens, logout and a list of signed-in devices
 - 🛡️ Middleware for protected routes and role checks, with the user ready in every handler
 - 📱 Optional two-factor authentication that works with any authenticator app
 - 🚦 Rate limiting, bcrypt in an isolate and logins that don't reveal which accounts exist
@@ -127,6 +128,10 @@ All bodies are JSON. Paths are relative to where you mount `authRouter`.
 | `POST /2fa/setup` 🔒 | `password` | `secret` and `otpauthUri` for a QR code |
 | `POST /2fa/enable` 🔒 | `code` | Recovery codes, shown once |
 | `POST /2fa/disable` 🔒 | `password`, `code` | |
+| `POST /logout` | `refreshToken` | Ends this session (with `enableSessions`) |
+| `POST /logout-everywhere` 🔒 | | Ends all sessions and access tokens |
+| `GET /sessions` 🔒 | | `sessions` of the user |
+| `DELETE /sessions/<id>` 🔒 | | Ends one of the user's sessions |
 
 🔒 needs an access token, but no verified email.
 
@@ -173,6 +178,7 @@ For your own gates there is `auth.authenticate(request)`, which returns `Authent
 | `canLogin` | Optional. Return a response to refuse a login with the correct password, e.g. locked accounts |
 | `onLoginSucceeded`, `onLoginFailed` | Optional, e.g. for notifications or your own lockout |
 | Two-factor hooks | `enable2FA`, see below |
+| Session hooks | `enableSessions`, see below |
 
 </details>
 
@@ -215,6 +221,36 @@ The two `consume` hooks are what stops a code from being used twice.
 </details>
 
 <details>
+<summary><b>Sessions</b></summary>
+<br />
+
+Without sessions, refresh tokens are JWTs: nothing to store, but they can't be revoked one by one. With
+`AuthSettings(enableSessions: true)` every login starts a session you store, and the refresh token becomes
+`<session id>.<secret>`:
+
+- Every `/refresh` returns a new refresh token, the client has to keep the newest one.
+- An older refresh token used again ends the session, it was copied. Parallel refreshes with the token that was just
+  replaced only get a `401` for `sessionRotationGrace` (30 seconds).
+- `/logout`, `/logout-everywhere`, `GET /sessions` and `DELETE /sessions/<id>` become available.
+- A password change, a password reset and turning two-factor on or off end all other sessions. `/2fa/enable` and
+  `/2fa/disable` return new `tokens` for the current client.
+- JWT refresh tokens from before keep working once and are turned into a session.
+
+| Hook | Job |
+|---|---|
+| `createSession` | Store the session |
+| `findSession` | Load it by id, `null` if there is none |
+| `rotateSession` | Atomically replace it, `false` unless the stored `tokenHash` still equals `fromTokenHash` |
+| `revokeSession` | Delete it |
+| `listSessions` | All sessions of the user, expired and outdated ones are filtered out for you |
+| `onTokenVersionChanged` | Store the raised token version, which ends all sessions |
+
+Only the SHA-256 hash of the secret is stored. `AuthSession` has `toJson` and `fromJson` for file or document storage.
+Use `auth.startSession(user)` to start a session from your own code, `auth.issueTokens(user)` gives stateless tokens.
+
+</details>
+
+<details>
 <summary><b>Configuration</b></summary>
 <br />
 
@@ -226,6 +262,8 @@ The two `consume` hooks are what stops a code from being used twice.
 | `AuthSettings.emailVerificationTokenTTL` | 1 hour |
 | `AuthSettings.maxBodyBytes` | 64 KiB |
 | `AuthSettings.passwordHashRounds` | 12 |
+| `AuthSettings.maxFailedLogins` | 10 per `failedLoginWindow` (15 minutes) and login, `0` turns it off |
+| `AuthSettings.sessionRotationGrace` | 30 seconds |
 | `TwoFactorSettings.challengeTokenTTL` | 5 minutes |
 | `TwoFactorSettings.allowedDriftSteps` | 1 (30 seconds each way) |
 | `TwoFactorSettings.recoveryCodeCount` | 10 |
@@ -238,6 +276,9 @@ errorResponses: ErrorResponses.defaults().override({
   ErrorType.invalidLoginCredentials: {'code': 'invalid_credentials'},
 }),
 ```
+
+After `maxFailedLogins` wrong passwords for one login, further logins with it get `429` until the window has passed,
+for unknown logins too, so the lock doesn't reveal which accounts exist. The count lives in memory.
 
 The password change and two-factor limiters count per account. Your own limiters for them find the user id under
 `DartAuth.accountContextKey` in the request context.

@@ -1,5 +1,7 @@
 import 'package:json_annotation/json_annotation.dart';
 
+import 'session_tokens.dart';
+
 part 'two_factor_responses.g.dart';
 
 @JsonSerializable()
@@ -33,11 +35,12 @@ class TwoFactorSetupResponse {
   Map<String, dynamic> toJson() => _$TwoFactorSetupResponseToJson(this);
 }
 
-@JsonSerializable()
+@JsonSerializable(explicitToJson: true, includeIfNull: false)
 class TwoFactorEnableResponse {
   final List<String> recoveryCodes;
+  final SessionTokens? tokens;
 
-  TwoFactorEnableResponse({required this.recoveryCodes});
+  TwoFactorEnableResponse({required this.recoveryCodes, this.tokens});
 
   factory TwoFactorEnableResponse.fromJson(Map<String, dynamic> json) =>
       _$TwoFactorEnableResponseFromJson(json);

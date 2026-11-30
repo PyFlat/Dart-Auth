@@ -1,6 +1,7 @@
 library;
 
 export 'models.dart';
+export 'src/models/data/auth_session.dart';
 export 'src/auth_result.dart';
 export 'src/auth_settings.dart';
 export 'src/dart_auth.dart';

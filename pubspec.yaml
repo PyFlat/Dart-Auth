@@ -1,6 +1,6 @@
 name: dart_auth
 description: A simple authentication library for Dart-Shelf, providing password hashing and JWT token generation.
-version: 2.0.0
+version: 2.1.0
 repository: https://github.com/PyFlat/Dart-Auth
 publish_to: none
 

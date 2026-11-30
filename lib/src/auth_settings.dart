@@ -4,6 +4,10 @@ class AuthSettings {
   final bool enablePasswordChange;
   final bool enableEmailVerification;
   final bool enable2FA;
+  final bool enableSessions;
+  final Duration sessionRotationGrace;
+  final int maxFailedLogins;
+  final Duration failedLoginWindow;
   final int passwordHashRounds;
   final Duration accessTokenTTL;
   final Duration refreshTokenTTL;
@@ -19,6 +23,10 @@ class AuthSettings {
     this.enablePasswordChange = true,
     this.enableEmailVerification = false,
     this.enable2FA = false,
+    this.enableSessions = false,
+    this.sessionRotationGrace = const Duration(seconds: 30),
+    this.maxFailedLogins = 10,
+    this.failedLoginWindow = const Duration(minutes: 15),
     this.passwordHashRounds = 12,
     this.accessTokenTTL = const Duration(minutes: 60),
     this.refreshTokenTTL = const Duration(days: 30),

@@ -42,8 +42,14 @@ TwoFactorEnableResponse _$TwoFactorEnableResponseFromJson(
   recoveryCodes: (json['recoveryCodes'] as List<dynamic>)
       .map((e) => e as String)
       .toList(),
+  tokens: json['tokens'] == null
+      ? null
+      : SessionTokens.fromJson(json['tokens'] as Map<String, dynamic>),
 );
 
 Map<String, dynamic> _$TwoFactorEnableResponseToJson(
   TwoFactorEnableResponse instance,
-) => <String, dynamic>{'recoveryCodes': instance.recoveryCodes};
+) => <String, dynamic>{
+  'recoveryCodes': instance.recoveryCodes,
+  'tokens': ?instance.tokens?.toJson(),
+};
