@@ -89,14 +89,13 @@ abstract class UserManager<
   Future<bool> onTwoFactorDisabled({required TUser user}) =>
       _hookMissing('AuthSettings.enable2FA');
 
-  /// Must atomically store [counter] and return false unless it is greater
-  /// than the last stored one, otherwise codes can be replayed.
+  /// Must be atomic: false unless [counter] is greater than the stored one.
   Future<bool> consumeTotpCounter({
     required TUser user,
     required int counter,
   }) => _hookMissing('AuthSettings.enable2FA');
 
-  /// Must atomically remove [codeHash] and return false if it was not stored.
+  /// Must be atomic: false if [codeHash] was not stored.
   Future<bool> consumeRecoveryCode({
     required TUser user,
     required String codeHash,
