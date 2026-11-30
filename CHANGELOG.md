@@ -1,3 +1,11 @@
+## 2.2.0
+
+- New `POST /url-token`, `createUrlToken` and `JwtType.urlToken`: tokens for `?token=` that live 30 seconds
+  (`urlTokenTTL`), accepted with `authMiddleware(allowUrlToken: true)`.
+- `allowQueryToken`, which takes the access token from the URL, is deprecated.
+- New `isCurrent(jwt)` to check long-lived connections such as WebSockets.
+- Projects with their own `JwtData` class run `build_runner` again, so the new `JwtType` value is known.
+
 ## 2.1.0
 
 - Optional sessions with `AuthSettings(enableSessions: true)` and the session hooks of `UserManager`: rotating refresh

@@ -21,6 +21,7 @@ import 'models/responses/login_response.dart';
 import 'models/responses/refresh_response.dart';
 import 'models/responses/session_tokens.dart';
 import 'models/responses/two_factor_responses.dart';
+import 'models/responses/url_token_response.dart';
 import 'password_hasher.dart';
 import 'totp.dart';
 import 'user_manager.dart';
@@ -219,24 +220,33 @@ class DartAuth<
 
   Future<Authentication<TUser, TJwt>> authenticate(
     Request request, {
+    bool allowUrlToken = false,
+    @Deprecated('Use allowUrlToken with tokens from POST /url-token')
     bool allowQueryToken = false,
   }) async {
     final header = request.headers['authorization'];
-    final String? token;
+    final query = request.url.queryParameters['token'];
+    final TJwt? payload;
     if (header != null) {
       if (!header.startsWith('Bearer ')) {
         return Rejected(_unauthorized(ErrorType.missingToken));
       }
-      token = header.substring(7);
+      payload = jwt.verify(
+        token: header.substring(7),
+        type: JwtType.accessToken,
+      );
+    } else if (query != null && (allowUrlToken || allowQueryToken)) {
+      payload =
+          (allowUrlToken
+              ? jwt.verify(token: query, type: JwtType.urlToken)
+              : null) ??
+          (allowQueryToken
+              ? jwt.verify(token: query, type: JwtType.accessToken)
+              : null);
     } else {
-      token = allowQueryToken ? request.url.queryParameters['token'] : null;
-    }
-
-    if (token == null) {
       return const Anonymous();
     }
 
-    final payload = jwt.verify(token: token, type: JwtType.accessToken);
     if (payload == null) {
       return Rejected(_unauthorized(ErrorType.invalidPayload));
     }
@@ -251,13 +261,19 @@ class DartAuth<
   }
 
   Middleware authMiddleware({
+    bool allowUrlToken = false,
+    @Deprecated('Use allowUrlToken with tokens from POST /url-token')
     bool allowQueryToken = false,
     bool optional = false,
     bool Function(Request request)? allowUnverifiedEmail,
   }) {
     return (Handler innerHandler) {
       return (Request request) async {
-        switch (await authenticate(request, allowQueryToken: allowQueryToken)) {
+        switch (await authenticate(
+          request,
+          allowUrlToken: allowUrlToken,
+          allowQueryToken: allowQueryToken,
+        )) {
           case Rejected(:final response):
             return response;
           case Anonymous():
@@ -319,6 +335,8 @@ class DartAuth<
 
     final protected = authMiddleware(allowUnverifiedEmail: (_) => true);
 
+    r.post('/url-token', protected(_urlToken));
+
     if (settings.enablePasswordChange) {
       r.post('/change-password', protected(_changePassword));
     }
@@ -351,6 +369,14 @@ class DartAuth<
 
   String createPasswordResetToken(TUser user) =>
       createToken(user, JwtType.passwordResetToken);
+
+  String createUrlToken(TUser user) => createToken(user, JwtType.urlToken);
+
+  Future<bool> isCurrent(TJwt jwt) async =>
+      switch (await userManager.findById(id: jwt.id)) {
+        AuthOk(:final user) => user.tokenVersion == jwt.tokenVersion,
+        _ => false,
+      };
 
   LoginResponse<TUser> issueTokens(TUser user) =>
       _loginResponse(_statelessTokens(user), user);
@@ -456,6 +482,7 @@ class DartAuth<
     JwtType.passwordResetToken => settings.passwordResetTokenTTL,
     JwtType.twoFactorChallengeToken =>
       settings.twoFactorSettings.challengeTokenTTL,
+    JwtType.urlToken => settings.urlTokenTTL,
   };
 
   Response _unauthorized(ErrorType type) =>
@@ -704,6 +731,16 @@ class DartAuth<
           ),
         );
     }
+  }
+
+  Future<Response> _urlToken(Request req) async {
+    final now = DateTime.now().toUtc();
+    return JsonResponse.ok(
+      UrlTokenResponse(
+        token: createUrlToken(req.authUser<TUser>()),
+        expiresAt: now.add(settings.urlTokenTTL),
+      ).toJson(),
+    );
   }
 
   Future<Response> _logout(Request req) async {

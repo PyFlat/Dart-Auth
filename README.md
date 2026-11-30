@@ -123,6 +123,7 @@ All bodies are JSON. Paths are relative to where you mount `authRouter`.
 | `POST /request-password-reset` | `id` | Always `200` |
 | `POST /reset-password` | `token`, `password` | Signs the user out everywhere |
 | `POST /change-password` 🔒 | `currentPassword`, `newPassword` | New tokens, other sessions are signed out |
+| `POST /url-token` 🔒 | | A 30 second `token` for `?token=` |
 | `GET /verify-email?token=` | | HTML page (with `enableEmailVerification`) |
 | `POST /2fa/verify` | `challengeToken`, `code` | Tokens (with `enable2FA`) |
 | `POST /2fa/setup` 🔒 | `password` | `secret` and `otpauthUri` for a QR code |
@@ -147,15 +148,13 @@ and `enablePasswordChange` in `AuthSettings`. Their routes are gone then, and so
 ```dart
 auth.authMiddleware()                          // valid access token and, if enabled, a verified email
 auth.authMiddleware(optional: true)            // also lets requests without a token through
-auth.authMiddleware(allowQueryToken: true)     // also reads ?token=, only for browser WebSockets
+auth.authMiddleware(allowUrlToken: true)       // also reads a URL token from ?token=, see below
 auth.authMiddleware(allowUnverifiedEmail: (req) => req.url.path == 'resend-verification')
 auth.authorize((user, req) => user.isAdmin)    // after authMiddleware, 403 otherwise
 ```
 
 Handlers read `req.authUser<MyUser>()` and `req.authJwt<MyJwt>()`, or `req.authUserOrNull<MyUser>()` behind an
 optional middleware. `req.url.path` is relative to the mount point and has no leading slash.
-
-Only allow `?token=` where a header is impossible, URLs end up in logs and browser history.
 
 For your own gates there is `auth.authenticate(request)`, which returns `Authenticated(user, jwt)`, `Anonymous()` or
 `Rejected(response)`.
@@ -198,6 +197,31 @@ The success and failure pages of `/verify-email` can be replaced through `EmailV
 
 `/request-password-reset` doesn't wait for `sendPasswordResetMessage` and ignores its errors, so the response time
 doesn't reveal which users exist. Log failures inside the hook.
+
+</details>
+
+<details>
+<summary><b>Browser WebSockets and downloads</b></summary>
+<br />
+
+Browsers can't set headers on WebSockets, links or `<img>` tags, so the token has to go into the URL, where it ends up
+in logs and the browser history. Don't put the access token there. The client fetches a URL token right before, it
+lives 30 seconds (`urlTokenTTL`) and only works where `allowUrlToken` is set:
+
+```dart
+// server
+app.get('/ws', const Pipeline().addMiddleware(auth.authMiddleware(allowUrlToken: true)).addHandler(socket.handler));
+
+// client
+final res = await http.post(Uri.parse('$base/auth/url-token'), headers: {'authorization': 'Bearer $accessToken'});
+final url = '$base/ws?token=${UrlTokenResponse.fromJson(jsonDecode(res.body)).token}';
+```
+
+A connection that stays open outlives its token, so check it now and then with `auth.isCurrent(jwt)`, which turns
+false once the user is deleted or signed out everywhere. [Roomsocket](https://github.com/PyFlat/Roomsocket) does both
+for you with `queryTokenProvider` on the client and `revalidate` on the server.
+
+`allowQueryToken` still takes the access token from the URL, but is deprecated.
 
 </details>
 
@@ -260,6 +284,7 @@ Use `auth.startSession(user)` to start a session from your own code, `auth.issue
 | `AuthSettings.refreshTokenTTL` | 30 days |
 | `AuthSettings.passwordResetTokenTTL` | 30 minutes |
 | `AuthSettings.emailVerificationTokenTTL` | 1 hour |
+| `AuthSettings.urlTokenTTL` | 30 seconds |
 | `AuthSettings.maxBodyBytes` | 64 KiB |
 | `AuthSettings.passwordHashRounds` | 12 |
 | `AuthSettings.maxFailedLogins` | 10 per `failedLoginWindow` (15 minutes) and login, `0` turns it off |

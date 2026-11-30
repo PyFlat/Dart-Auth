@@ -475,6 +475,81 @@ void main() {
     });
   });
 
+  group('url tokens', () {
+    Future<int> withUrlToken(
+      _Auth auth, {
+      String? header,
+      String? query,
+    }) async {
+      final handler = auth
+          .authMiddleware(allowUrlToken: true)
+          .call((req) => Response.ok('ok'));
+      return (await handler(
+        _apiRequest(header: header, query: query),
+      )).statusCode;
+    }
+
+    Future<(String, String)> tokens(_Auth auth, _Manager manager) async {
+      manager.users['alice']!.emailVerified = true;
+      final access = (await _login(auth))['token'] as String;
+      final (status, body) = await _post(auth, '/url-token', {}, token: access);
+      expect(status, 200);
+      return (access, body['token'] as String);
+    }
+
+    test('are short-lived and need an access token', () async {
+      final (auth, manager) = await _setup();
+      final (access, _) = await tokens(auth, manager);
+
+      final (status, body) = await _post(auth, '/url-token', {}, token: access);
+      final expiresIn = DateTime.parse(
+        body['expiresAt'],
+      ).difference(DateTime.now());
+
+      expect(status, 200);
+      expect(expiresIn, lessThanOrEqualTo(const Duration(seconds: 30)));
+      expect((await _post(auth, '/url-token', {})).$1, 401);
+    });
+
+    test('work in the query with allowUrlToken', () async {
+      final (auth, manager) = await _setup();
+      final (access, url) = await tokens(auth, manager);
+
+      expect(await withUrlToken(auth, query: url), 200);
+      expect(await withUrlToken(auth, query: access), 401);
+      expect(await _protected(auth, query: url), 401);
+    });
+
+    test('are no access tokens', () async {
+      final (auth, manager) = await _setup();
+      final (_, url) = await tokens(auth, manager);
+
+      expect(await _protected(auth, header: 'Bearer $url'), 401);
+      expect(await withUrlToken(auth, header: 'Bearer $url'), 401);
+    });
+
+    test('die with the token version', () async {
+      final (auth, manager) = await _setup();
+      final (_, url) = await tokens(auth, manager);
+
+      manager.users['alice']!.tokenVersion++;
+
+      expect(await withUrlToken(auth, query: url), 401);
+    });
+
+    test('isCurrent notices sign outs and deleted users', () async {
+      final (auth, manager) = await _setup();
+      final (_, url) = await tokens(auth, manager);
+      final jwt = auth.jwt.verify(token: url, type: JwtType.urlToken)!;
+
+      expect(await auth.isCurrent(jwt), isTrue);
+      manager.users['alice']!.tokenVersion++;
+      expect(await auth.isCurrent(jwt), isFalse);
+      manager.users.remove('alice');
+      expect(await auth.isCurrent(jwt), isFalse);
+    });
+  });
+
   group('authenticate', () {
     test('tells anonymous, rejected and authenticated apart', () async {
       final (auth, _) = await _setup();
