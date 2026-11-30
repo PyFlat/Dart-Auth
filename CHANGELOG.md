@@ -1,3 +1,8 @@
+## 2.2.1
+
+- Requires `pyflat_shared_utils` 0.0.15: the IP based limiters only trust `CF-Connecting-IP` and `X-Forwarded-For`
+  from proxies in loopback and private networks.
+
 ## 2.2.0
 
 - New `POST /url-token`, `createUrlToken` and `JwtType.urlToken`: tokens for `?token=` that live 30 seconds

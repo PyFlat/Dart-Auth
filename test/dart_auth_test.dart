@@ -115,7 +115,7 @@ RateLimiter _openLimiter() => RateLimiter(
   minInterval: Duration.zero,
   maxPerWindow: 100000,
   window: const Duration(minutes: 1),
-  getIpFromRequest: (_) => 'test',
+  keyFromRequest: (_) => 'test',
 );
 
 typedef _Auth = DartAuth<UserData, RegisterData, JwtData>;

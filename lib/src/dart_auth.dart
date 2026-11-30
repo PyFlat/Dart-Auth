@@ -215,7 +215,7 @@ class DartAuth<
         minInterval: Duration(seconds: 1),
         maxPerWindow: maxPerWindow,
         window: Duration(minutes: 15),
-        getIpFromRequest: (req) => req.context[accountContextKey] as String?,
+        keyFromRequest: RateLimitKeys.context(accountContextKey),
       );
 
   Future<Authentication<TUser, TJwt>> authenticate(

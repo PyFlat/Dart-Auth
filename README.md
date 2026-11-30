@@ -302,6 +302,11 @@ errorResponses: ErrorResponses.defaults().override({
 }),
 ```
 
+The login, register and reset limiters count per client IP and only trust `CF-Connecting-IP` and `X-Forwarded-For`
+from proxies in loopback and private networks. If clients in your LAN reach the server directly, pass limiters with
+`keyFromRequest: RateLimitKeys.ip(trustedProxies: const [])`, see
+[pyflat_shared_utils](https://pub.dev/packages/pyflat_shared_utils).
+
 After `maxFailedLogins` wrong passwords for one login, further logins with it get `429` until the window has passed,
 for unknown logins too, so the lock doesn't reveal which accounts exist. The count lives in memory.
 
