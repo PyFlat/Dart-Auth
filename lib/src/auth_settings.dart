@@ -5,6 +5,7 @@ class AuthSettings {
   final bool enableEmailVerification;
   final bool enable2FA;
   final bool enableSessions;
+  final bool checkSessionOnRequest;
   final Duration sessionRotationGrace;
   final int maxFailedLogins;
   final Duration failedLoginWindow;
@@ -25,6 +26,7 @@ class AuthSettings {
     this.enableEmailVerification = false,
     this.enable2FA = false,
     this.enableSessions = false,
+    this.checkSessionOnRequest = false,
     this.sessionRotationGrace = const Duration(seconds: 30),
     this.maxFailedLogins = 10,
     this.failedLoginWindow = const Duration(minutes: 15),

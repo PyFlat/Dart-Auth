@@ -27,10 +27,15 @@ class JwtCodec<TJwtData extends JwtData> {
     this.fromJson = fromJson ?? (json) => JwtData.fromJson(json) as TJwtData;
   }
 
-  String createToken({required TJwtData data, required Duration duration}) {
+  String createToken({
+    required TJwtData data,
+    required Duration duration,
+    Map<String, Object?> claims = const {},
+  }) {
     final now = DateTime.now().toUtc();
     final payload = {
       ...data.toJson(),
+      ...claims,
       'iat': _seconds(now),
       'exp': _seconds(now.add(duration)),
       'iss': issuer,
@@ -41,7 +46,13 @@ class JwtCodec<TJwtData extends JwtData> {
     return '$signingInput.${_encode(_sign(signingInput))}';
   }
 
-  TJwtData? verify({required String token, required JwtType type}) {
+  TJwtData? verify({required String token, required JwtType type}) =>
+      verifyWithClaims(token: token, type: type)?.data;
+
+  ({TJwtData data, Map<String, dynamic> claims})? verifyWithClaims({
+    required String token,
+    required JwtType type,
+  }) {
     try {
       final parts = token.split('.');
       if (parts.length != 3) return null;
@@ -69,7 +80,7 @@ class JwtCodec<TJwtData extends JwtData> {
       final data = fromJson(payload);
       if (data.type != type) return null;
 
-      return data;
+      return (data: data, claims: payload);
     } catch (e) {
       return null;
     }

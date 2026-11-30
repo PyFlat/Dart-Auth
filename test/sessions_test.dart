@@ -118,6 +118,7 @@ typedef _Auth = DartAuth<UserData, RegisterData, JwtData>;
 
 Future<(_Auth, _Manager)> _setup({
   bool enableSessions = true,
+  bool checkSessionOnRequest = false,
   Duration sessionRotationGrace = const Duration(seconds: 30),
   int maxFailedLogins = 10,
 }) async {
@@ -126,6 +127,7 @@ Future<(_Auth, _Manager)> _setup({
     userManager: manager,
     settings: AuthSettings(
       enableSessions: enableSessions,
+      checkSessionOnRequest: checkSessionOnRequest,
       enable2FA: true,
       sessionRotationGrace: sessionRotationGrace,
       maxFailedLogins: maxFailedLogins,
@@ -355,12 +357,12 @@ void main() {
           'lastUsedAt',
           'expiresAt',
           'userAgent',
+          'current',
         }),
       );
-      expect(
-        sessions.map((s) => s['id']),
-        contains((current['refreshToken'] as String).split('.').first),
-      );
+      expect(sessions.where((s) => s['current'] == true).map((s) => s['id']), [
+        (current['refreshToken'] as String).split('.').first,
+      ]);
     });
 
     test('revokes an own session but not a foreign one', () async {
@@ -390,22 +392,51 @@ void main() {
       expect(manager.sessions.keys, contains(bobId));
     });
 
-    test('a password change ends the other sessions', () async {
-      final (auth, _) = await _setup();
-      final other = await _login(auth);
-      final current = await _login(auth);
+    test(
+      'a password change ends the other sessions and keeps this one',
+      () async {
+        final (auth, manager) = await _setup();
+        final other = await _login(auth);
+        final current = await _login(auth);
+        final currentId = (current['refreshToken'] as String).split('.').first;
+
+        final (status, body) = await _call(
+          auth,
+          'POST',
+          '/change-password',
+          token: current['token'],
+          body: {'currentPassword': _password, 'newPassword': 'new password'},
+        );
+        final renewed = body['refreshToken'] as String;
+
+        expect(status, 200);
+        expect(renewed.split('.').first, currentId);
+        expect(renewed, isNot(current['refreshToken']));
+        expect(manager.sessions[currentId]!.tokenVersion, 1);
+        expect((await _refresh(auth, other['refreshToken'])).$1, 401);
+        expect((await _refresh(auth, renewed)).$1, 200);
+        expect(manager.sessions.keys, [currentId]);
+      },
+    );
+
+    test('a password change with a stateless token starts a session', () async {
+      final (auth, manager) = await _setup();
+      final stateless = auth.issueTokens(
+        (await manager.findById(id: 'alice')).userOrNull!,
+      );
 
       final (status, body) = await _call(
         auth,
         'POST',
         '/change-password',
-        token: current['token'],
+        token: stateless.token,
         body: {'currentPassword': _password, 'newPassword': 'new password'},
       );
 
       expect(status, 200);
-      expect((await _refresh(auth, other['refreshToken'])).$1, 401);
-      expect((await _refresh(auth, body['refreshToken'])).$1, 200);
+      expect(manager.sessions.keys, [
+        (body['refreshToken'] as String).split('.').first,
+      ]);
     });
 
     test(
@@ -435,9 +466,17 @@ void main() {
           },
         );
         final tokens = SessionTokens.fromJson(body['tokens']);
+        final currentId = (current['refreshToken'] as String).split('.').first;
 
         expect(status, 200);
         expect(manager.users['alice']!.tokenVersion, 1);
+        expect(tokens.refreshToken.split('.').first, currentId);
+        expect(
+          auth.jwt
+              .verifyWithClaims(token: tokens.token, type: JwtType.accessToken)!
+              .claims['sid'],
+          currentId,
+        );
         expect((await _refresh(auth, other['refreshToken'])).$1, 401);
         expect((await _refresh(auth, tokens.refreshToken)).$1, 200);
       },
@@ -476,6 +515,132 @@ void main() {
       expect(status, 200);
       expect(body.containsKey('refreshToken'), isFalse);
       expect(manager.sessions, isEmpty);
+    });
+  });
+
+  group('checkSessionOnRequest', () {
+    Future<int> me(_Auth auth, String token) async =>
+        (await _call(auth, 'GET', '/sessions', token: token)).$1;
+
+    Future<int> withUrlToken(_Auth auth, String token) async {
+      final handler = auth
+          .authMiddleware(allowUrlToken: true)
+          .call((req) => Response.ok('ok'));
+      return (await handler(
+        Request('GET', Uri.parse('http://localhost/ws?token=$token')),
+      )).statusCode;
+    }
+
+    test('a revoked session ends its access token right away', () async {
+      final (auth, _) = await _setup(checkSessionOnRequest: true);
+      final phone = await _login(auth);
+      final laptop = await _login(auth);
+      final phoneId = (phone['refreshToken'] as String).split('.').first;
+
+      await _call(auth, 'DELETE', '/sessions/$phoneId', token: laptop['token']);
+
+      expect(await me(auth, phone['token']), 401);
+      expect(await me(auth, laptop['token']), 200);
+    });
+
+    test('logout ends the access token too', () async {
+      final (auth, _) = await _setup(checkSessionOnRequest: true);
+      final login = await _login(auth);
+
+      await _call(
+        auth,
+        'POST',
+        '/logout',
+        body: {'refreshToken': login['refreshToken']},
+      );
+
+      expect(await me(auth, login['token']), 401);
+    });
+
+    test('url tokens belong to the session of their access token', () async {
+      final (auth, manager) = await _setup(checkSessionOnRequest: true);
+      final login = await _login(auth);
+      final (_, body) = await _call(
+        auth,
+        'POST',
+        '/url-token',
+        token: login['token'],
+      );
+      final urlToken = body['token'] as String;
+      final verified = auth.jwt.verifyWithClaims(
+        token: urlToken,
+        type: JwtType.urlToken,
+      )!;
+      final sessionId = verified.claims['sid'] as String;
+
+      expect(await withUrlToken(auth, urlToken), 200);
+      expect(await auth.isCurrent(verified.data, sessionId: sessionId), isTrue);
+
+      manager.sessions.clear();
+
+      expect(await withUrlToken(auth, urlToken), 401);
+      expect(
+        await auth.isCurrent(verified.data, sessionId: sessionId),
+        isFalse,
+      );
+    });
+
+    test('handlers know the session of the request', () async {
+      final (auth, _) = await _setup(checkSessionOnRequest: true);
+      final login = await _login(auth);
+      String? seen;
+      final handler = auth.authMiddleware().call((req) {
+        seen = req.authSessionId;
+        return Response.ok('ok');
+      });
+
+      await handler(
+        Request(
+          'GET',
+          Uri.parse('http://localhost/api'),
+          headers: {'authorization': 'Bearer ${login['token']}'},
+        ),
+      );
+
+      expect(seen, (login['refreshToken'] as String).split('.').first);
+    });
+
+    test('refreshed access tokens keep the session', () async {
+      final (auth, manager) = await _setup(checkSessionOnRequest: true);
+      final login = await _login(auth);
+      final (_, refreshed) = await _refresh(auth, login['refreshToken']);
+
+      expect(await me(auth, refreshed['token']), 200);
+      manager.sessions.clear();
+      expect(await me(auth, refreshed['token']), 401);
+    });
+
+    test('without it a revoked session keeps its access token', () async {
+      final (auth, _) = await _setup();
+      final login = await _login(auth);
+
+      await _call(
+        auth,
+        'POST',
+        '/logout',
+        body: {'refreshToken': login['refreshToken']},
+      );
+
+      expect(await me(auth, login['token']), 200);
+    });
+
+    test('stateless tokens are not affected', () async {
+      final (auth, _) = await _setup(checkSessionOnRequest: true);
+      final user = UserData(id: 'alice');
+
+      final token = auth.issueTokens(user).token;
+      final verified = auth.jwt.verifyWithClaims(
+        token: token,
+        type: JwtType.accessToken,
+      )!;
+
+      expect(verified.claims.containsKey('sid'), isFalse);
+      expect(await me(auth, token), 200);
     });
   });
 

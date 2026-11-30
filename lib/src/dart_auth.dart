@@ -113,6 +113,8 @@ extension AuthRequest on Request {
   T? authUserOrNull<T extends AuthUser>() =>
       context[DartAuth.userContextKey] as T?;
 
+  String? get authSessionId => context[DartAuth.sessionContextKey] as String?;
+
   T _authValue<T>(String key) {
     final value = context[key];
     if (value is T) {
@@ -147,6 +149,7 @@ class DartAuth<
 
   static const jwtContextKey = 'dart_auth.jwt';
   static const userContextKey = 'dart_auth.user';
+  static const sessionContextKey = 'dart_auth.session';
 
   static const accountContextKey = 'dart_auth.account';
 
@@ -226,38 +229,57 @@ class DartAuth<
   }) async {
     final header = request.headers['authorization'];
     final query = request.url.queryParameters['token'];
-    final TJwt? payload;
+    final ({TJwt data, Map<String, dynamic> claims})? verified;
     if (header != null) {
       if (!header.startsWith('Bearer ')) {
         return Rejected(_unauthorized(ErrorType.missingToken));
       }
-      payload = jwt.verify(
+      verified = jwt.verifyWithClaims(
         token: header.substring(7),
         type: JwtType.accessToken,
       );
     } else if (query != null && (allowUrlToken || allowQueryToken)) {
-      payload =
+      verified =
           (allowUrlToken
-              ? jwt.verify(token: query, type: JwtType.urlToken)
+              ? jwt.verifyWithClaims(token: query, type: JwtType.urlToken)
               : null) ??
           (allowQueryToken
-              ? jwt.verify(token: query, type: JwtType.accessToken)
+              ? jwt.verifyWithClaims(token: query, type: JwtType.accessToken)
               : null);
     } else {
       return const Anonymous();
     }
 
-    if (payload == null) {
+    if (verified == null) {
       return Rejected(_unauthorized(ErrorType.invalidPayload));
     }
+    final payload = verified.data;
+    final sessionId = verified.claims['sid'] as String?;
 
-    return switch (await userManager.findById(id: payload.id)) {
-      AuthError(:final response) => Rejected(response),
-      AuthNotFound() => Rejected(_unauthorized(ErrorType.invalidUser)),
-      AuthOk(:final user) when user.tokenVersion != payload.tokenVersion =>
-        Rejected(_unauthorized(ErrorType.invalidTokenVersion)),
-      AuthOk(:final user) => Authenticated(user, payload),
-    };
+    switch (await userManager.findById(id: payload.id)) {
+      case AuthError(:final response):
+        return Rejected(response);
+      case AuthNotFound():
+        return Rejected(_unauthorized(ErrorType.invalidUser));
+      case AuthOk(:final user) when user.tokenVersion != payload.tokenVersion:
+        return Rejected(_unauthorized(ErrorType.invalidTokenVersion));
+      case AuthOk(:final user):
+        if (settings.checkSessionOnRequest &&
+            !await _isSessionActive(sessionId, user.id)) {
+          return Rejected(_unauthorized(ErrorType.invalidPayload));
+        }
+        return Authenticated(user, payload, sessionId: sessionId);
+    }
+  }
+
+  Future<bool> _isSessionActive(String? sessionId, String userId) async {
+    if (!settings.enableSessions || sessionId == null) {
+      return true;
+    }
+    final session = await userManager.findSession(id: sessionId);
+    return session != null &&
+        session.userId == userId &&
+        DateTime.now().toUtc().isBefore(session.expiresAt);
   }
 
   Middleware authMiddleware({
@@ -280,7 +302,7 @@ class DartAuth<
             return optional
                 ? innerHandler(request)
                 : _unauthorized(ErrorType.missingToken);
-          case Authenticated(:final user, :final jwt):
+          case Authenticated(:final user, :final jwt, :final sessionId):
             if (settings.enableEmailVerification &&
                 !user.emailVerified &&
                 !(allowUnverifiedEmail?.call(request) ?? false)) {
@@ -290,7 +312,11 @@ class DartAuth<
             }
             return innerHandler(
               request.change(
-                context: {jwtContextKey: jwt, userContextKey: user},
+                context: {
+                  jwtContextKey: jwt,
+                  userContextKey: user,
+                  sessionContextKey: ?sessionId,
+                },
               ),
             );
         }
@@ -358,11 +384,16 @@ class DartAuth<
     return r;
   }
 
-  String createToken(TUser user, JwtType type, {Duration? ttl}) =>
-      jwt.createToken(
-        data: _jwtDataFor(user, type),
-        duration: ttl ?? _ttlOf(type),
-      );
+  String createToken(
+    TUser user,
+    JwtType type, {
+    Duration? ttl,
+    String? sessionId,
+  }) => jwt.createToken(
+    data: _jwtDataFor(user, type),
+    duration: ttl ?? _ttlOf(type),
+    claims: {'sid': ?sessionId},
+  );
 
   String createEmailVerificationToken(TUser user) =>
       createToken(user, JwtType.emailVerificationToken);
@@ -370,11 +401,14 @@ class DartAuth<
   String createPasswordResetToken(TUser user) =>
       createToken(user, JwtType.passwordResetToken);
 
-  String createUrlToken(TUser user) => createToken(user, JwtType.urlToken);
+  String createUrlToken(TUser user, {String? sessionId}) =>
+      createToken(user, JwtType.urlToken, sessionId: sessionId);
 
-  Future<bool> isCurrent(TJwt jwt) async =>
+  Future<bool> isCurrent(TJwt jwt, {String? sessionId}) async =>
       switch (await userManager.findById(id: jwt.id)) {
-        AuthOk(:final user) => user.tokenVersion == jwt.tokenVersion,
+        AuthOk(:final user) =>
+          user.tokenVersion == jwt.tokenVersion &&
+              await _isSessionActive(sessionId, user.id),
         _ => false,
       };
 
@@ -396,7 +430,7 @@ class DartAuth<
     );
     await userManager.createSession(session: session);
     return SessionTokens(
-      token: createToken(user, JwtType.accessToken),
+      token: createToken(user, JwtType.accessToken, sessionId: session.id),
       issuedAt: now,
       expiresAt: now.add(settings.accessTokenTTL),
       refreshToken: '${session.id}.$secret',
@@ -415,10 +449,44 @@ class DartAuth<
     );
   }
 
-  Future<SessionTokens> _tokensFor(TUser user, Request req) async =>
-      settings.enableSessions
-      ? startSession(user, userAgent: _userAgent(req))
-      : _statelessTokens(user);
+  Future<SessionTokens> _tokensFor(TUser user, Request req) async {
+    if (!settings.enableSessions) {
+      return _statelessTokens(user);
+    }
+    return await _renewSession(user, req.authSessionId) ??
+        await startSession(user, userAgent: _userAgent(req));
+  }
+
+  Future<SessionTokens?> _renewSession(TUser user, String? sessionId) async {
+    final session = sessionId == null
+        ? null
+        : await userManager.findSession(id: sessionId);
+    if (session == null || session.userId != user.id) {
+      return null;
+    }
+    final now = DateTime.now().toUtc();
+    final secret = _randomToken(32);
+    final renewed = session.rotate(
+      tokenHash: _hashSecret(secret),
+      now: now,
+      expiresAt: now.add(settings.refreshTokenTTL),
+      tokenVersion: user.tokenVersion,
+    );
+    final ok = await userManager.rotateSession(
+      session: renewed,
+      fromTokenHash: session.tokenHash,
+    );
+    if (!ok) {
+      return null;
+    }
+    return SessionTokens(
+      token: createToken(user, JwtType.accessToken, sessionId: session.id),
+      issuedAt: now,
+      expiresAt: now.add(settings.accessTokenTTL),
+      refreshToken: '${session.id}.$secret',
+      refreshExpiresAt: renewed.expiresAt,
+    );
+  }
 
   LoginResponse<TUser> _loginResponse(SessionTokens tokens, TUser user) =>
       LoginResponse<TUser>(
@@ -723,7 +791,7 @@ class DartAuth<
         }
         return _refreshResponse(
           SessionTokens(
-            token: createToken(user, JwtType.accessToken),
+            token: createToken(user, JwtType.accessToken, sessionId: id),
             issuedAt: now,
             expiresAt: now.add(settings.accessTokenTTL),
             refreshToken: '$id.$next',
@@ -737,7 +805,10 @@ class DartAuth<
     final now = DateTime.now().toUtc();
     return JsonResponse.ok(
       UrlTokenResponse(
-        token: createUrlToken(req.authUser<TUser>()),
+        token: createUrlToken(
+          req.authUser<TUser>(),
+          sessionId: req.authSessionId,
+        ),
         expiresAt: now.add(settings.urlTokenTTL),
       ).toJson(),
     );
@@ -785,7 +856,7 @@ class DartAuth<
           if (session.userId == user.id &&
               session.tokenVersion == user.tokenVersion &&
               now.isBefore(session.expiresAt))
-            session.toInfo().toJson(),
+            session.toInfo(current: session.id == req.authSessionId).toJson(),
       ],
     });
   }
@@ -808,9 +879,7 @@ class DartAuth<
     final reloaded = ok
         ? (await userManager.findById(id: user.id)).userOrNull
         : null;
-    return reloaded == null
-        ? null
-        : startSession(reloaded, userAgent: _userAgent(req));
+    return reloaded == null ? null : _tokensFor(reloaded, req);
   }
 
   Future<Response> _register(Request req) async {

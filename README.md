@@ -217,8 +217,9 @@ final res = await http.post(Uri.parse('$base/auth/url-token'), headers: {'author
 final url = '$base/ws?token=${UrlTokenResponse.fromJson(jsonDecode(res.body)).token}';
 ```
 
-A connection that stays open outlives its token, so check it now and then with `auth.isCurrent(jwt)`, which turns
-false once the user is deleted or signed out everywhere. [Roomsocket](https://github.com/PyFlat/Roomsocket) does both
+A connection that stays open outlives its token, so check it now and then with
+`auth.isCurrent(jwt, sessionId: req.authSessionId)`, which turns false once the user is deleted or signed out
+everywhere, or the session is gone. URL tokens carry the session of the access token they were made with. [Roomsocket](https://github.com/PyFlat/Roomsocket) does both
 for you with `queryTokenProvider` on the client and `revalidate` on the server.
 
 `allowQueryToken` still takes the access token from the URL, but is deprecated.
@@ -256,9 +257,15 @@ Without sessions, refresh tokens are JWTs: nothing to store, but they can't be r
 - An older refresh token used again ends the session, it was copied. Parallel refreshes with the token that was just
   replaced only get a `401` for `sessionRotationGrace` (30 seconds).
 - `/logout`, `/logout-everywhere`, `GET /sessions` and `DELETE /sessions/<id>` become available.
-- A password change, a password reset and turning two-factor on or off end all other sessions. `/2fa/enable` and
-  `/2fa/disable` return new `tokens` for the current client.
+- A password change, a password reset and turning two-factor on or off end all other sessions. The current session
+  keeps its id with a new refresh token, `/change-password` returns it like a login, `/2fa/enable` and `/2fa/disable`
+  as `tokens`.
 - JWT refresh tokens from before keep working once and are turned into a session.
+- `GET /sessions` marks the session of the request with `current`, handlers read it with `req.authSessionId`.
+
+Ending a session stops its refresh token, but its access token works until it expires. With
+`AuthSettings(checkSessionOnRequest: true)` every request with a session token also loads the session and gets `401`
+once it is gone, at the cost of one `findSession` per request.
 
 | Hook | Job |
 |---|---|
@@ -289,6 +296,7 @@ Use `auth.startSession(user)` to start a session from your own code, `auth.issue
 | `AuthSettings.passwordHashRounds` | 12 |
 | `AuthSettings.maxFailedLogins` | 10 per `failedLoginWindow` (15 minutes) and login, `0` turns it off |
 | `AuthSettings.sessionRotationGrace` | 30 seconds |
+| `AuthSettings.checkSessionOnRequest` | `false` |
 | `TwoFactorSettings.challengeTokenTTL` | 5 minutes |
 | `TwoFactorSettings.allowedDriftSteps` | 1 (30 seconds each way) |
 | `TwoFactorSettings.recoveryCodeCount` | 10 |

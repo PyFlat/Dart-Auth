@@ -12,6 +12,7 @@ SessionInfo _$SessionInfoFromJson(Map<String, dynamic> json) => SessionInfo(
   lastUsedAt: DateTime.parse(json['lastUsedAt'] as String),
   expiresAt: DateTime.parse(json['expiresAt'] as String),
   userAgent: json['userAgent'] as String?,
+  current: json['current'] as bool? ?? false,
 );
 
 Map<String, dynamic> _$SessionInfoToJson(SessionInfo instance) =>
@@ -21,4 +22,5 @@ Map<String, dynamic> _$SessionInfoToJson(SessionInfo instance) =>
       'lastUsedAt': instance.lastUsedAt.toIso8601String(),
       'expiresAt': instance.expiresAt.toIso8601String(),
       'userAgent': instance.userAgent,
+      'current': instance.current,
     };

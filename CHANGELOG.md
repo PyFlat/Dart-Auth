@@ -1,3 +1,13 @@
+## 2.3.0
+
+- Access and URL tokens from a session carry its id as `sid`. With `AuthSettings(checkSessionOnRequest: true)` they
+  stop working as soon as their session is ended, not only when they expire.
+- New `req.authSessionId`, `Authenticated.sessionId` and `isCurrent(jwt, sessionId:)`.
+- `GET /sessions` marks the session of the request with `current`.
+- `/change-password`, `/2fa/enable` and `/2fa/disable` keep the current session and its id, with a new refresh token
+  and the new token version. Before, they started a new session.
+- `JwtCodec.createToken` takes extra `claims`, `verifyWithClaims` returns them.
+
 ## 2.2.1
 
 - Requires `pyflat_shared_utils` 0.0.15: the IP based limiters only trust `CF-Connecting-IP` and `X-Forwarded-For`

@@ -9,6 +9,7 @@ class SessionInfo {
   final DateTime lastUsedAt;
   final DateTime expiresAt;
   final String? userAgent;
+  final bool current;
 
   SessionInfo({
     required this.id,
@@ -16,6 +17,7 @@ class SessionInfo {
     required this.lastUsedAt,
     required this.expiresAt,
     this.userAgent,
+    this.current = false,
   });
 
   factory SessionInfo.fromJson(Map<String, dynamic> json) =>

@@ -32,24 +32,26 @@ class AuthSession {
     required String tokenHash,
     required DateTime now,
     required DateTime expiresAt,
+    int? tokenVersion,
   }) => AuthSession(
     id: id,
     userId: userId,
     tokenHash: tokenHash,
     previousTokenHash: this.tokenHash,
-    tokenVersion: tokenVersion,
+    tokenVersion: tokenVersion ?? this.tokenVersion,
     createdAt: createdAt,
     lastUsedAt: now,
     expiresAt: expiresAt,
     userAgent: userAgent,
   );
 
-  SessionInfo toInfo() => SessionInfo(
+  SessionInfo toInfo({bool current = false}) => SessionInfo(
     id: id,
     createdAt: createdAt,
     lastUsedAt: lastUsedAt,
     expiresAt: expiresAt,
     userAgent: userAgent,
+    current: current,
   );
 
   factory AuthSession.fromJson(Map<String, dynamic> json) =>

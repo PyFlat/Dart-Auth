@@ -38,8 +38,9 @@ sealed class Authentication<TUser, TJwt> {
 final class Authenticated<TUser, TJwt> extends Authentication<TUser, TJwt> {
   final TUser user;
   final TJwt jwt;
+  final String? sessionId;
 
-  const Authenticated(this.user, this.jwt);
+  const Authenticated(this.user, this.jwt, {this.sessionId});
 }
 
 final class Anonymous<TUser, TJwt> extends Authentication<TUser, TJwt> {
